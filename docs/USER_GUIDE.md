@@ -70,7 +70,7 @@ Each **drawing** pass row includes:
 - Mandrel / plug (when applicable)
 - Interpass heat treatment fields (temperature, time, gas, equipment, notes)
 
-**Right-click** a row to **Edit process…**, **Insert process above/below**, or **Remove process**. Process types: **Reducer**, **Drawing**, **Annealing**, **Straightening**, **Sandblasting**. The first row stays labeled **Incoming**; its process type can be set (default **Reducer**) with equipment and parameters. Equipment can be typed freely; if the name is new you are asked to save it to the **plant equipment list** (plants keep a limited set). Auxiliary steps keep tube size from the previous drawing exit (Incoming mirrors Tubing Project OD/ID) and are skipped by analytical/FEA drawing math.
+**Right-click** a row to **Edit process…**, **Insert process above/below**, or **Remove process**. Process types: **Reducer**, **Drawing**, **Annealing**, **Straightening**, **Sandblasting**, **Cutting**, **Cleaning**. The first row stays labeled **Incoming**; its process type can be set (default **Reducer**) with equipment and parameters. Equipment can be typed freely; if the name is new you are asked to save it to the **plant equipment list** (plants keep a limited set). Auxiliary steps keep tube size from the previous drawing exit (Incoming mirrors Tubing Project OD/ID) and are skipped by analytical/FEA drawing math. Straightening, Sandblasting, Cutting and Cleaning lines leave the size, die, lubricant, mandrel and heat-treatment columns blank; only Annealing uses Temperature, Time and Protective Gas.
 
 You can also edit cells directly, fit equal area-reduction steps to hit a target OD or ID, and snap semi-die angles to values in die inventory. Changes propagate to BOM, quotation, and plots when you refresh the schedule.
 
@@ -103,7 +103,7 @@ Use this for verification or research setups. The packaged app ships without dol
 
 Generates line items from the **full** pass schedule (not only drawing):
 
-- Incoming / reducer and every auxiliary process (annealing, straightening, sandblasting, …)
+- Incoming / reducer and every auxiliary process (annealing, straightening, sandblasting, cutting, cleaning, …)
 - Per drawing pass: die size, semi-die α, lubricant, mandrel/plug, and OD/ID before→after
 - Equipment, heat-treat temperature/time/gas, and notes from the schedule
 
@@ -119,7 +119,7 @@ Maintain a library of semi-dies (angle α, OD range, stock status). The app can:
 
 ### Quotation
 
-Builds a customer quote from stock mass (geometry × density × price/kg) plus a charge line for **every** Pass schedule step (Incoming / reducer, drawing, annealing, straightening, sandblasting, …) and editable service lines (preprocessing, postprocessing, expedite, extras). Schedule edits refresh the Quotation table automatically. Export to Excel.
+Builds a customer quote from stock mass (geometry × density × price/kg) plus a charge line for **every** Pass schedule step (Incoming / reducer, drawing, annealing, straightening, sandblasting, cutting, cleaning, …) and editable service lines (preprocessing, postprocessing, expedite, extras). Schedule edits refresh the Quotation table automatically. Export to Excel.
 
 ---
 

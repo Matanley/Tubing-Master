@@ -136,14 +136,13 @@ def pass_charge_lines_from_project(project: Dict[str, Any]) -> List[Dict[str, An
             od_a = float(r["od_after"])
             delta = od_a - od_b
             alpha = float(r["alpha_deg"])
-            dies = f"α={alpha:.2f}°"
-            if equipment:
-                dies = f"{dies}; {equipment}"
+            lubricant = str(r.get("lubricant", "") or "").strip()
+            dies = "; ".join(x for x in (f"α={alpha:.2f}°", lubricant, equipment) if x)
             lines.append(
                 {
                     "line_kind": "pass",
                     "pass": int(r["pass"]),
-                    "kind": "drawing",
+                    "kind": str(r.get("kind") or "drawing"),
                     "schedule_index": int(r.get("schedule_index") or 0),
                     "step": str(r.get("step") or f"Pass {int(r['pass'])}"),
                     "description": f"OD {od_b:.4f} -> {od_a:.4f} mm (Δ {delta:+.4f} mm)",

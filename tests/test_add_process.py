@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from tubing_master.ui.add_process_dialog import (
+    drawing_kind_from_method,
     is_auxiliary_process_kind,
+    is_drawing_process_kind,
     normalize_process_kind,
     process_kind_display_label,
+    process_kind_step_prefix,
 )
 from tubing_master.ui.main_window import _merge_legacy_interleaved_pass_schedule_passes
 from tubing_master.engine import drawing_pass_dicts
@@ -22,6 +25,11 @@ def test_normalize_process_kind_aliases():
     assert is_auxiliary_process_kind("sandblasting")
     assert is_auxiliary_process_kind("reducer")
     assert not is_auxiliary_process_kind("drawing")
+    assert is_drawing_process_kind("floating_plug_drawing")
+    assert is_drawing_process_kind("sink_drawing")
+    assert drawing_kind_from_method("Floating plug drawing") == "floating_plug_drawing"
+    assert process_kind_step_prefix("floating_plug_drawing") == "Floating Plug"
+    assert process_kind_step_prefix("sink_drawing") == "Sink"
 
 
 def test_merge_keeps_auxiliary_process_rows():
@@ -55,3 +63,15 @@ def test_merge_still_folds_legacy_ht_without_kind():
     assert len(merged) == 1
     assert float(merged[0]["r"]) == 0.12
     assert merged[0]["temperature"] == "900"
+
+
+def test_cutting_and_cleaning_kinds():
+    from tubing_master.bom_detail import _normalize_kind
+    from tubing_master.ui.add_process_dialog import is_geometry_holding_process_kind, process_kind_display_label
+
+    for raw, kind in (("Cutting", "cutting"), ("cut-off", "cutting"), ("Sawing", "cutting"), ("Cleaning", "cleaning"), ("Degreasing", "cleaning")):
+        assert normalize_process_kind(raw) == kind
+        assert _normalize_kind(raw, area_reduction=0.0) == kind
+    for kind in ("cutting", "cleaning"):
+        assert is_auxiliary_process_kind(kind) and is_geometry_holding_process_kind(kind)
+    assert process_kind_display_label("cleaning") == "Cleaning"

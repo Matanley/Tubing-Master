@@ -131,7 +131,9 @@ def _append_quotation_line_rows(ws, q: Dict[str, Any]) -> None:
     for ln in q.get("lines") or []:
         lk = str(ln.get("line_kind") or "pass")
         if lk == "pass" and ln.get("pass") is not None:
-            ps = str(int(ln["pass"]))
+            ps = str(ln.get("step") or int(ln["pass"]))
+        elif lk == "process":
+            ps = str(ln.get("step") or ln.get("kind") or "Process")
         elif lk == "surcharge":
             ps = "—"
         elif lk == "process_charge":

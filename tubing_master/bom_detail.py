@@ -5,22 +5,91 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 from tubing_master.engine import annulus_od_id_trajectory, drawing_pass_dicts
+from tubing_master.plant_equipment import custom_process_label, is_custom_process_kind
 
 _PROCESS_KIND_LABELS: Dict[str, str] = {
     "reducer": "Reducer",
     "drawing": "Drawing",
+    "sink_drawing": "Sink Drawing",
+    "floating_plug_drawing": "Floating Plug Drawing",
+    "long_mandrel_drawing": "Long Mandrel Drawing",
+    "fixed_plug_drawing": "Fixed Plug Drawing",
+    "short_mandrel_drawing": "Short Mandrel Drawing",
+    "tethered_plug_drawing": "Tethered Plug Drawing",
     "annealing": "Annealing",
     "straightening": "Straightening",
     "sandblasting": "Sandblasting",
+    "cutting": "Cutting",
+    "cleaning": "Cleaning",
 }
-_AUX_KINDS = frozenset({"reducer", "annealing", "straightening", "sandblasting"})
+
+_PROCESS_STEP_PREFIXES: Dict[str, str] = {
+    "reducer": "Reducer",
+    "drawing": "Drawing",
+    "sink_drawing": "Sink",
+    "floating_plug_drawing": "Floating Plug",
+    "long_mandrel_drawing": "Long Mandrel",
+    "fixed_plug_drawing": "Fixed Plug",
+    "short_mandrel_drawing": "Short Mandrel",
+    "tethered_plug_drawing": "Tethered Plug",
+    "annealing": "Annealing",
+    "straightening": "Straightening",
+    "sandblasting": "Sandblasting",
+    "cutting": "Cutting",
+    "cleaning": "Cleaning",
+}
+
+_AUX_KINDS = frozenset({"reducer", "annealing", "straightening", "sandblasting", "cutting", "cleaning"})
+_DRAW_KINDS = frozenset(
+    {
+        "drawing",
+        "sink_drawing",
+        "floating_plug_drawing",
+        "long_mandrel_drawing",
+        "fixed_plug_drawing",
+        "short_mandrel_drawing",
+        "tethered_plug_drawing",
+    }
+)
+
+
+def _drawing_kind_from_method(method: str) -> str:
+    m = (method or "").strip().lower()
+    if "floating" in m and "plug" in m:
+        return "floating_plug_drawing"
+    if "tethered" in m and "plug" in m:
+        return "tethered_plug_drawing"
+    if "fixed" in m and "plug" in m:
+        return "fixed_plug_drawing"
+    if "short" in m and "mandrel" in m:
+        return "short_mandrel_drawing"
+    if "long" in m and "mandrel" in m:
+        return "long_mandrel_drawing"
+    if "mandrel" in m:
+        return "long_mandrel_drawing"
+    if "plug" in m:
+        return "floating_plug_drawing"
+    if "sink" in m or "rodless" in m:
+        return "sink_drawing"
+    return "drawing"
 
 
 def _normalize_kind(raw: Any, *, area_reduction: float = 0.0) -> str:
-    s = str(raw or "").strip().lower().replace(" ", "_")
+    s = str(raw or "").strip().lower()
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    s = s.replace("-", "_").replace(" ", "_")
     aliases = {
         "draw": "drawing",
         "drawing_pass": "drawing",
+        "sink": "sink_drawing",
+        "rodless": "sink_drawing",
+        "rodless_drawing": "sink_drawing",
+        "floating_plug": "floating_plug_drawing",
+        "long_mandrel": "long_mandrel_drawing",
+        "fixed_plug": "fixed_plug_drawing",
+        "short_mandrel": "short_mandrel_drawing",
+        "tethered_plug": "tethered_plug_drawing",
         "ht": "annealing",
         "heat_treatment": "annealing",
         "anneal": "annealing",
@@ -30,25 +99,52 @@ def _normalize_kind(raw: Any, *, area_reduction: float = 0.0) -> str:
         "blast": "sandblasting",
         "sand_blast": "sandblasting",
         "sandblast": "sandblasting",
+        "cut": "cutting",
+        "cut_off": "cutting",
+        "cutoff": "cutting",
+        "sawing": "cutting",
+        "clean": "cleaning",
+        "washing": "cleaning",
+        "degreasing": "cleaning",
         "reduce": "reducer",
         "incoming": "reducer",
         "incoming_tube": "reducer",
     }
     s = aliases.get(s, s)
-    if s in _PROCESS_KIND_LABELS:
+    if s in _PROCESS_KIND_LABELS or is_custom_process_kind(s):
         return s
     if float(area_reduction or 0.0) > 0.0:
         return "drawing"
     return "drawing"
 
 
-def _kind_label(kind: str) -> str:
+def _kind_label(kind: str, *, fallback_method: str = "") -> str:
     k = _normalize_kind(kind)
-    return _PROCESS_KIND_LABELS.get(k, k.title())
+    if is_custom_process_kind(k):
+        return custom_process_label(k)
+    if k == "drawing" and fallback_method:
+        mapped = _drawing_kind_from_method(fallback_method)
+        if mapped != "drawing":
+            k = mapped
+    return _PROCESS_KIND_LABELS.get(k, k.replace("_", " ").title())
+
+
+def _step_prefix(kind: str, *, fallback_method: str = "") -> str:
+    k = _normalize_kind(kind)
+    if k == "drawing" and fallback_method:
+        mapped = _drawing_kind_from_method(fallback_method)
+        if mapped != "drawing":
+            k = mapped
+    return _PROCESS_STEP_PREFIXES.get(k, _kind_label(k))
 
 
 def _is_aux(kind: str) -> bool:
-    return _normalize_kind(kind) in _AUX_KINDS
+    k = _normalize_kind(kind)
+    return k in _AUX_KINDS or is_custom_process_kind(k)
+
+
+def _is_draw_kind(kind: str) -> bool:
+    return _normalize_kind(kind) in _DRAW_KINDS
 
 
 def merge_bom_detail_notes(
@@ -70,8 +166,20 @@ def merge_bom_detail_notes(
             row["notes"] = notes_map[k]
 
 
-def _is_sink_drawing(method: str) -> bool:
-    m = (method or "").lower()
+def _is_sink_kind(kind: str, *, fallback_method: str = "") -> bool:
+    k = _normalize_kind(kind)
+    if k == "sink_drawing":
+        return True
+    if k in (
+        "reducer",
+        "floating_plug_drawing",
+        "long_mandrel_drawing",
+        "fixed_plug_drawing",
+        "short_mandrel_drawing",
+        "tethered_plug_drawing",
+    ):
+        return False
+    m = (fallback_method or "").lower()
     return "sink" in m or "rodless" in m
 
 
@@ -80,7 +188,7 @@ def _process_notes(p: Dict[str, Any], *, kind: str) -> str:
     temp = str(p.get("temperature", "") or "").strip()
     time_s = str(p.get("time", "") or "").strip()
     gas = str(p.get("protective_gas", "") or "").strip()
-    if kind in ("annealing", "drawing") or temp or time_s or gas:
+    if kind == "annealing" or gas:
         if temp or time_s or gas:
             ht = []
             if temp:
@@ -104,7 +212,7 @@ def _schedule_process_entries(project: Dict[str, Any]) -> List[Tuple[str, Dict[s
     if isinstance(incoming, dict):
         inc = dict(incoming)
         kind = _normalize_kind(inc.get("kind") or "reducer", area_reduction=0.0)
-        if kind == "drawing":
+        if _is_draw_kind(kind):
             kind = "reducer"
         inc["kind"] = kind
         inc["r"] = 0.0
@@ -127,11 +235,11 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     Die/tool rows keep integer ``pass`` = drawing index (1-based) for inventory match
     and quotation. Auxiliary / Incoming use ``pass`` = 0 and ``schedule_index`` for order.
+    Step names use ``<Type Prefix> <Step #>`` (1-based after Incoming).
     """
     in_od = float(project.get("in_od_mm", 12.0))
     in_id = float(project.get("in_id_mm", 10.0))
     method = str(project.get("drawing_method", ""))
-    sink = _is_sink_drawing(method)
 
     entries = _schedule_process_entries(project)
     draw_dicts = drawing_pass_dicts([p for role, p in entries if role == "pass"])
@@ -146,6 +254,7 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     for role, p in entries:
         schedule_index += 1
+        step_no = max(1, schedule_index - 1)
         try:
             r_raw = float(p.get("r", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -155,7 +264,7 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
         notes = _process_notes(p, kind=kind)
 
         if role == "incoming":
-            if kind == "drawing":
+            if _is_draw_kind(kind):
                 kind = "reducer"
             rows.append(
                 {
@@ -177,7 +286,7 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
             )
             continue
 
-        is_draw = kind == "drawing" and r_raw > 0.0
+        is_draw = (_is_draw_kind(kind) or kind == "reducer") and r_raw > 0.0
         if is_draw and draw_i + 1 < len(traj):
             od_b, id_b = traj[draw_i]
             od_a, id_a = traj[draw_i + 1]
@@ -188,14 +297,22 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
                 alpha = float(p.get("alpha_deg", 12.0))
             except (TypeError, ValueError):
                 alpha = 12.0
+            eff_kind = (
+                _drawing_kind_from_method(method)
+                if kind == "drawing" and _drawing_kind_from_method(method) != "drawing"
+                else kind
+            )
+            step_label = f"{_step_prefix(eff_kind, fallback_method=method)} {step_no}"
+            row_sink = _is_sink_kind(eff_kind, fallback_method=method)
             rows.append(
                 {
                     "pass": pass_no,
                     "schedule_index": schedule_index,
-                    "step": f"Pass {pass_no}",
+                    "step": step_label,
                     "item": "Die",
-                    "kind": "drawing",
+                    "kind": eff_kind,
                     "equipment": equipment,
+                    "lubricant": str(p.get("lubricant", "") or "").strip(),
                     "alpha_deg": alpha,
                     "r": r_raw,
                     "od_before": od_b,
@@ -206,14 +323,14 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "row_kind": "die",
                 }
             )
-            if not sink:
+            if not row_sink:
                 rows.append(
                     {
                         "pass": pass_no,
                         "schedule_index": schedule_index,
-                        "step": f"Pass {pass_no}",
+                        "step": step_label,
                         "item": "Mandrel / plug",
-                        "kind": "drawing",
+                        "kind": eff_kind,
                         "equipment": equipment,
                         "alpha_deg": None,
                         "r": None,
@@ -229,14 +346,15 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         if not _is_aux(kind):
             kind = _normalize_kind(kind, area_reduction=0.0)
-            if kind == "drawing":
+            if _is_draw_kind(kind):
                 kind = "annealing"
         label = _kind_label(kind)
+        step_label = f"{_step_prefix(kind)} {step_no}"
         rows.append(
             {
                 "pass": 0,
                 "schedule_index": schedule_index,
-                "step": label,
+                "step": step_label,
                 "item": label,
                 "kind": kind,
                 "equipment": equipment,

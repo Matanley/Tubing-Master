@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QPalette,
     QShowEvent,
+    QValidator,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,9 +37,11 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -47,6 +51,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QTabWidget,
@@ -127,10 +132,13 @@ from tubing_master.optimization import (
     recommended_pass_count,
 )
 from tubing_master.bom_detail import compute_pass_die_rows, merge_detail_into_pass_bom_payload
+from tubing_master.plant_equipment import TABLE_DIES, TABLE_EQUIPMENT, TABLE_GASES, TABLE_LUBRICANTS
 from tubing_master.die_inventory import (
-    DEFAULT_ANGLE_TOLERANCE_DEG,
     DEFAULT_BEARING_LENGTH_MM,
-    draw_pass_match_details,
+    DIE_MATERIAL_CHOICES,
+    area_reduction_for_exit_od,
+    die_size_mm,
+    nearest_dies,
     inventory_alpha_updates_before_last_pass,
     normalize_die_records,
     snap_alpha_deg_from_inventory,
@@ -158,9 +166,15 @@ from tubing_master.project_history import (
     workdir_projects_dir,
 )
 from tubing_master.ui.add_process_dialog import (
+    drawing_kind_from_method,
     is_auxiliary_process_kind,
+    is_drawing_process_kind,
+    is_geometry_holding_process_kind,
+    is_reducing_process_kind,
+    is_sink_process_kind,
     normalize_process_kind,
     process_kind_display_label,
+    process_kind_step_prefix,
     run_add_process_dialog,
 )
 from tubing_master.ui.cross_section_strip import (
@@ -193,35 +207,31 @@ _COL_PS_NOTES = 10
 #          Semi-die α, Lubricant, Mandrel/Plug, Equipment, Notes
 _BOM_COL_LUBRICANT = 8
 _BOM_COL_COUNT = 12
-# Die-inventory match shading applies only to this column (semi-die α), not the whole row.
-_PASS_SCHEDULE_DIE_MATCH_COL = _COL_SEMI_DIE_ANGLE
-# Protective atmosphere presets for Pass Schedule inter-pass heat treatment (column 8).
-_PROTECTIVE_GAS_OPTIONS: tuple[str, ...] = (
-    "—",
-    "Air",
-    "Nitrogen",
-    "Argon",
-    "Argon + 6% H₂",
-    "Forming gas (H₂/N₂)",
-    "Hydrogen",
-    "Vacuum / sealed furnace",
-)
 # Display names map to friction coefficient μ for the analytical engine.
-_LUBRICANT_PRESETS_MM: list[tuple[str, float]] = [
-    ("Dry / boundary (μ≈0.02)", 0.02),
-    ("Low-viscosity oil (μ≈0.04)", 0.04),
-    ("Drawing oil — typical (μ≈0.06)", 0.06),
-    ("Heavy-duty compound (μ≈0.08)", 0.08),
-    ("Soap / stiff compound (μ≈0.10)", 0.10),
-    ("High-pressure lubricant (μ≈0.12)", 0.12),
-]
+# Lubricant combo items: μ in UserRole (engine friction), stock name in this role.
+_LUBRICANT_NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_LUBRICANT_OTHER_DATA = "__other__"
+# Equipments & Consumables tab: category-list key for the stock lubricant list.
+_LUBRICANTS_CATEGORY = "__lubricants__"
+# ...and for the shop die inventory (its own page, saved with the project).
+_DIES_CATEGORY = "__dies__"
+_GASES_CATEGORY = "__protective_gases__"
 
 # Pass Schedule tab index (used for cross-section strip height sync).
 _TAB_INDEX_PASS_SCHEDULE = 1
-_TAB_INDEX_OPTIMIZATION = 2
-_TAB_INDEX_FEA = 3
-# Die inventory tab index (shop dies vs schedule).
-_TAB_INDEX_DIE_INVENTORY = 5
+_EQUIPMENT_OTHER_LABEL = "Other…"
+_EQUIPMENT_OTHER_DATA = "__other__"
+# Vertical-header flag: the user chose this row's process type, so propagation from earlier rows stops here.
+_ROW_USER_SET_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_CELL_USER_SET_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+# Vertical-header data: the row's semi-die angle α (°); the schedule column now shows the die size.
+_ALPHA_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+# Vertical-header data: inventory die chosen in the Die Size dropdown (dict), or None for the calculated size.
+_DIE_ROLE = int(Qt.ItemDataRole.UserRole) + 4
+# Plant process types + equipment catalog maintenance.
+_TAB_INDEX_EQUIPMENTS = 2
+_TAB_INDEX_OPTIMIZATION = 3
+_TAB_INDEX_FEA = 4
 # Quotation tab index (auto-refresh quote lines when selected).
 _TAB_INDEX_QUOTATION = 6
 # Nearest history rows shown in Judgment + copied to ./suggested_projects/ for Fetch History.
@@ -229,23 +239,27 @@ _CLOSEST_HISTORY_REFERENCE_COUNT = 3
 _ADD_NEW_MATERIAL_ITEM = "Add New Material..."
 
 # Pass Schedule row shading (die availability vs inventory).
-_DIE_INV_COL_COUNT = 10
+_DIE_INV_COL_COUNT = 12
 _DIE_INV_COL_NAME = 0
 _DIE_INV_COL_ALPHA = 1
-_DIE_INV_COL_OD_MIN = 2
-_DIE_INV_COL_OD_MAX = 3
-_DIE_INV_COL_BEAR = 4
-_DIE_INV_COL_MATERIAL = 5
-_DIE_INV_COL_SUPPLIER = 6
-_DIE_INV_COL_STOCK = 7
-_DIE_INV_COL_QUANTITY = 8
-_DIE_INV_COL_NOTES = 9
+_DIE_INV_COL_ID_MIN = 2
+_DIE_INV_COL_ID_MAX = 3
+_DIE_INV_COL_DIE_OD = 4
+_DIE_INV_COL_BEAR = 5
+_DIE_INV_COL_MATERIAL = 6
+_DIE_INV_COL_SUPPLIER = 7
+_DIE_INV_COL_PART_NO = 8
+_DIE_INV_COL_STOCK = 9
+_DIE_INV_COL_QUANTITY = 10
+_DIE_INV_COL_NOTES = 11
+# Field key of each built-in die column, by column index; added columns follow after these.
+_DIE_INV_BUILTIN_KEYS = (
+    "name", "alpha_deg", "id_min_mm", "id_max_mm", "die_od_mm", "bearing_length_mm",
+    "material", "supplier", "part_no", "in_stock", "quantity", "notes",
+)
+# Die Name item: values of every added column for that die (also of columns currently not shown).
+_DIE_CUSTOM_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
-_DIE_ALERT_AVAILABLE_BG = "#d4edda"
-_DIE_ALERT_UNAVAILABLE_BG = "#fff3cd"
-_DIE_ALERT_NONE_BG = "#f8d7da"
-_DIE_ALERT_EMPTY_INV_BG = "#e9ecef"
-_DIE_ALERT_NO_GEOM_BG = "#dee2e6"
 
 
 def _pass_table_row_count_for_draws(n_draw: int) -> int:
@@ -267,7 +281,7 @@ def _merge_legacy_interleaved_pass_schedule_passes(passes: list[Dict[str, Any]])
     Older projects stored alternating draw / inter-pass rows. Merge each inter-pass row's HT fields
     into the preceding draw-pass row when r>0 / r<=0 pattern matches, then drop inter-pass rows.
 
-    Rows with an explicit auxiliary ``kind`` (annealing / straightening / sandblasting) are kept.
+    Rows with an explicit auxiliary ``kind`` (annealing / straightening / sandblasting / cutting / cleaning) are kept.
     """
     if not passes:
         return []
@@ -282,14 +296,14 @@ def _merge_legacy_interleaved_pass_schedule_passes(passes: list[Dict[str, Any]])
         except (TypeError, ValueError):
             r = 0.0
         kind = normalize_process_kind(p.get("kind"), area_reduction=r)
-        if is_auxiliary_process_kind(kind):
+        if is_auxiliary_process_kind(kind) and not (kind == "reducer" and r > 0):
             p["kind"] = kind
             p["r"] = 0.0
             out.append(p)
             i += 1
             continue
         if r > 0:
-            p["kind"] = "drawing"
+            p["kind"] = kind if is_reducing_process_kind(kind) else "drawing"
             if i + 1 < n and isinstance(passes[i + 1], dict):
                 q = passes[i + 1]
                 try:
@@ -350,8 +364,45 @@ class _CenteredTableItemDelegate(QStyledItemDelegate):
         return editor
 
 
+class _FractionPercentSpinBox(QDoubleSpinBox):
+    """``value()`` is a 0–1 fraction; the box shows and accepts percent (0.1 ↔ "10.00 %")."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setDecimals(6)
+        self.setSuffix(" %")
+
+    def _percent_text(self, text: str) -> str:
+        return text.replace(self.suffix(), "").replace("%", "").strip().replace(",", ".")
+
+    def textFromValue(self, v: float) -> str:
+        return f"{v * 100.0:.2f}"
+
+    def valueFromText(self, text: str) -> float:
+        t = self._percent_text(text)
+        # Unchanged display text keeps the full-precision value (e.g. r solved for a die bore).
+        if t == self.textFromValue(self.value()):
+            return self.value()
+        try:
+            return float(t) / 100.0
+        except ValueError:
+            return self.value()
+
+    def validate(self, text: str, pos: int):
+        t = self._percent_text(text)
+        if t in ("", ".", "-"):
+            return (QValidator.State.Intermediate, text, pos)
+        try:
+            v = float(t) / 100.0
+        except ValueError:
+            return (QValidator.State.Invalid, text, pos)
+        if self.minimum() <= v <= self.maximum():
+            return (QValidator.State.Acceptable, text, pos)
+        return (QValidator.State.Intermediate, text, pos)
+
+
 class _DiameterSpinBox(QDoubleSpinBox):
-    """Tubing Project OD/ID box where typed text takes priority over the ▲/▼ steppers."""
+    """Diameter box where typed text takes priority over the ▲/▼ steppers (Tubing Project, die inventory)."""
 
     in_step = False
 
@@ -368,6 +419,13 @@ class _DiameterSpinBox(QDoubleSpinBox):
 
     def wheelEvent(self, event) -> None:
         # Let the page scroll; a wheel step would trigger a full geometry refresh.
+        event.ignore()
+
+
+class _NoWheelSpinBox(QSpinBox):
+    """Integer box that ignores the mouse wheel, so scrolling a table does not change values."""
+
+    def wheelEvent(self, event) -> None:
         event.ignore()
 
 
@@ -391,9 +449,16 @@ class TubingMaster(QMainWindow):
         self._material_property_overrides: Dict[str, Dict[str, Any]] = {}
         self._area_reduction_programmatic = False
         self._opt_preview_area_reduction_programmatic = False
-        self._semi_die_angle_programmatic = False
+        self._die_size_applying = False
+        self._die_entry_od_by_row: dict[int, float] = {}
+        self._die_calc_od_by_row: dict[int, float] = {}
         self._mandrel_plug_programmatic = False
         self._pass_schedule_ht_programmatic = False
+        self._last_project_drawing_kind: str = "sink_drawing"
+        # True once the user edits the Pass Schedule (or clicks Save Editing): automatic
+        # geometry-driven rebuilds must not overwrite those rows.
+        self._schedule_edits_locked = False
+        self._last_committed_diameters: tuple[float, float, float, float] | None = None
         # (tabs height px, Tubing cross-section strip height); used to mirror height on Pass Schedule.
         self._strip_plot_calib: tuple[int, int] | None = None
         # Prevent nested _refresh_schedule_visuals (Qt processEvents / mpl draw can re-enter).
@@ -474,9 +539,26 @@ class TubingMaster(QMainWindow):
         self.in_id_mm.setValue(self.in_od_mm.value())
         self.out_id_mm.setValue(self.out_od_mm.value())
 
-        method_box = QGroupBox("Drawing Method")
+        method_box = QGroupBox("Prefered Area of Reduction")
         method_form = QFormLayout(method_box)
-        self.drawing_method_combo = QComboBox()
+        self.preferred_area_reduction_spin = QDoubleSpinBox()
+        self.preferred_area_reduction_spin.setRange(1.0, 40.0)
+        self.preferred_area_reduction_spin.setDecimals(1)
+        self.preferred_area_reduction_spin.setSingleStep(0.5)
+        self.preferred_area_reduction_spin.setSuffix(" %")
+        self.preferred_area_reduction_spin.setValue(10.0)
+        self.preferred_area_reduction_spin.setKeyboardTracking(False)
+        self.preferred_area_reduction_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+        self.preferred_area_reduction_spin.setToolTip(
+            "Preferred annulus area reduction per pass. Scroll or use the arrows to change it; "
+            "it sets the suggested pass count and the area reduction of every drawing / reducer pass. "
+            "Process types (Sink, Floating Plug, Reducer, …) are chosen per row on the Pass Schedule tab."
+        )
+        method_form.addRow("Area Reduction Per Pass", self.preferred_area_reduction_spin)
+        # Project-level drawing method is derived from the first drawing pass on the Pass Schedule
+        # (kept for Fit OD/ID targeting, FEA tooling, file names, and saved projects).
+        self.drawing_method_combo = QComboBox(self)
+        self.drawing_method_combo.setVisible(False)
         self.drawing_method_combo.addItems(
             [
                 "Sink drawing (rodless drawing)",
@@ -491,7 +573,6 @@ class TubingMaster(QMainWindow):
             "Tooling / process for documentation and Fit Area Reductions: for Sink / rodless drawing, Fit targets "
             "target output OD (bore ID follows ratio). All other methods Fit target output ID (OD follows ratio)."
         )
-        method_form.addRow("Process", self.drawing_method_combo)
 
         self.material_box = QGroupBox("Material")
         material_box = self.material_box
@@ -521,8 +602,8 @@ class TubingMaster(QMainWindow):
         geom_grid.setContentsMargins(0, 0, 0, 0)
         geom_grid.addWidget(in_box, 0, 0)
         geom_grid.addWidget(out_box, 1, 0)
-        geom_grid.addWidget(method_box, 0, 1)
-        geom_grid.addWidget(material_box, 1, 1)
+        geom_grid.addWidget(material_box, 0, 1)
+        geom_grid.addWidget(method_box, 1, 1)
         geom_grid.setColumnStretch(0, 1)
         geom_grid.setColumnStretch(1, 1)
         geom_grid.setRowStretch(0, 1)
@@ -610,6 +691,7 @@ class TubingMaster(QMainWindow):
         self._style_id_spin_tracks_od(self.out_id_mm, True)
         self.material_combo.currentIndexChanged.connect(self._on_material_combo_changed)
         self.drawing_method_combo.currentIndexChanged.connect(self._on_material_or_drawing_changed)
+        self.preferred_area_reduction_spin.valueChanged.connect(self._on_preferred_area_reduction_changed)
         self._update_material_combo_tooltip()
         self._update_geometry_hints()
         self._update_project_history_panel()
@@ -668,14 +750,35 @@ class TubingMaster(QMainWindow):
 
         self.summary = QTextEdit()
         self.summary.setReadOnly(True)
-        self.summary.setMaximumHeight(80)
         self.summary.setMinimumHeight(56)
-        basic_layout.addWidget(self.summary)
+        # Ignore the text box's tall preferred height so the splitter decides how much it gets.
+        self.summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        basic_layout.addWidget(self.summary, 1)
 
         self.tubing_cross_section_strip = CrossSectionStripWidget()
-        basic_layout.addWidget(self.tubing_cross_section_strip, 1)
+        self.tubing_cross_section_strip.setMinimumHeight(80)
 
-        tabs.addTab(basic, "Tubing Project")
+        # Drag the handle above the side view to trade height between the summary and the side view.
+        basic_page = QWidget()
+        basic_page_layout = QVBoxLayout(basic_page)
+        basic_page_layout.setContentsMargins(0, 0, 0, 0)
+        self.tubing_project_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.tubing_project_splitter.setChildrenCollapsible(False)
+        self.tubing_project_splitter.setHandleWidth(8)
+        # Controls scroll when the side view is dragged taller than the remaining space allows.
+        self.tubing_project_top_scroll = QScrollArea()
+        self.tubing_project_top_scroll.setWidgetResizable(True)
+        self.tubing_project_top_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.tubing_project_top_scroll.setMinimumHeight(120)
+        self.tubing_project_top_scroll.setWidget(basic)
+        self.tubing_project_splitter.addWidget(self.tubing_project_top_scroll)
+        self.tubing_project_splitter.addWidget(self.tubing_cross_section_strip)
+        self.tubing_project_splitter.setStretchFactor(0, 0)
+        self.tubing_project_splitter.setStretchFactor(1, 1)
+        self.tubing_project_splitter.splitterMoved.connect(lambda *_: self._relayout_visible_figures())
+        basic_page_layout.addWidget(self.tubing_project_splitter, 1)
+
+        tabs.addTab(basic_page, "Tubing Project")
 
         # --- Passes tab: pass table + cross-section strip (baseline comparison via Tubing Project tab) ---
         passes_tab = QWidget()
@@ -767,9 +870,16 @@ class TubingMaster(QMainWindow):
             "this tab’s strip follows live edits."
         )
         self.sync_modifications_btn.clicked.connect(self._sync_modifications_to_tubing_project_baseline)
+        self.save_schedule_edits_btn = QPushButton("Save Editing")
+        self.save_schedule_edits_btn.setToolTip(
+            "Keep the edited Pass Schedule (process types, names, annealing rows, values). Switching tabs or "
+            "touching Tubing Project values no longer regenerates it; use Manual Reschedule or Fit to rebuild."
+        )
+        self.save_schedule_edits_btn.clicked.connect(self._save_pass_schedule_edits)
         for _w in (
             self.fit_target_schedule_btn,
             self.undo_fit_btn,
+            self.save_schedule_edits_btn,
             self.sync_modifications_btn,
             self.pass_schedule_save_history_btn,
             self.pass_schedule_save_as_btn,
@@ -790,7 +900,7 @@ class TubingMaster(QMainWindow):
                 "Output OD (mm)",
                 "Output ID (mm)",
                 "Area Reduction",
-                "Semi-Die Angle (°)",
+                "Die Size (mm)",
                 "Lubricants",
                 "Mandrel/Plug",
                 "Temperature",
@@ -801,6 +911,7 @@ class TubingMaster(QMainWindow):
             ]
         )
         self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         _th = self.table.horizontalHeader()
         _th.setStretchLastSection(True)
         for _c in range(self.table.columnCount()):
@@ -811,6 +922,9 @@ class TubingMaster(QMainWindow):
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_pass_schedule_context_menu)
+        _vh = self.table.verticalHeader()
+        _vh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        _vh.customContextMenuRequested.connect(self._on_pass_schedule_header_context_menu)
         self.table.blockSignals(True)
         try:
             self._rebuild_pass_table_for_draw_count(_MIN_PASS_TABLE_ROWS)
@@ -828,10 +942,19 @@ class TubingMaster(QMainWindow):
         self.pass_schedule_table_scroll.setWidget(self.table)
         left_pv.addWidget(self.pass_schedule_table_scroll, 1)
 
-        pass_outer.addWidget(left_pass, 0)
-
         self.pass_schedule_cross_section_strip = CrossSectionStripWidget()
-        pass_outer.addWidget(self.pass_schedule_cross_section_strip, 1)
+        self.pass_schedule_cross_section_strip.setMinimumHeight(80)
+        # Drag the handle between the table and the side view to show more schedule rows.
+        self.pass_schedule_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.pass_schedule_splitter.setChildrenCollapsible(False)
+        self.pass_schedule_splitter.setHandleWidth(8)
+        self.pass_schedule_splitter.addWidget(left_pass)
+        self.pass_schedule_splitter.addWidget(self.pass_schedule_cross_section_strip)
+        self.pass_schedule_splitter.setStretchFactor(0, 1)
+        self.pass_schedule_splitter.setStretchFactor(1, 1)
+        self.pass_schedule_splitter.splitterMoved.connect(self._on_pass_schedule_splitter_moved)
+        self._pass_strip_user_sized = False
+        pass_outer.addWidget(self.pass_schedule_splitter, 1)
 
         self.table.cellChanged.connect(self._on_pass_schedule_table_cell_changed)
         for sp in (self.in_od_mm, self.in_id_mm, self.out_od_mm, self.out_id_mm):
@@ -944,7 +1067,7 @@ class TubingMaster(QMainWindow):
                 "Output OD (mm)",
                 "Output ID (mm)",
                 "Area Reduction",
-                "Semi-Die Angle (°)",
+                "Die Size (mm)",
                 "Lubricants",
                 "Mandrel/Plug",
                 "Temperature",
@@ -1231,9 +1354,12 @@ class TubingMaster(QMainWindow):
         div.setContentsMargins(0, 0, 0, 0)
         div.setSpacing(6)
         die_inv_intro = QLabel(
-            "List shop dies by name, semi-die angle α (°), entry annulus OD band (mm), and bearing length for the schematic. "
-            "Select a row to update the side-view diagram (α, bearing length, OD band). "
-            "On Pass schedule, drawing passes are colored by inventory match: green / amber / red / gray."
+            "List shop dies by name, semi-die angle α (°), bore ID min / max (mm), die OD (mm), material "
+            "(tungsten carbide, diamond…), supplier and part number, plus bearing length for the schematic. "
+            "Dies are saved with the project. "
+            "Select a row to update the side-view diagram (α, bearing length, bore). "
+            "On Pass schedule, each drawing pass's Die Size offers the 5 listed dies closest to the calculated size; "
+            "choosing one sets that pass's area reduction."
         )
         die_inv_intro.setWordWrap(True)
         div.addWidget(die_inv_intro)
@@ -1287,25 +1413,6 @@ class TubingMaster(QMainWindow):
         die_right_w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         die_right.setContentsMargins(0, 0, 0, 0)
         die_right.setSpacing(6)
-        tol_row = QWidget()
-        tol_layout = QHBoxLayout(tol_row)
-        tol_layout.setContentsMargins(0, 0, 0, 0)
-        tol_match_lbl = QLabel("Angle match vs inventory α (±°):")
-        tol_match_lbl.setAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.die_inv_angle_tol = QDoubleSpinBox()
-        self.die_inv_angle_tol.setRange(0.01, 5.0)
-        self.die_inv_angle_tol.setDecimals(3)
-        self.die_inv_angle_tol.setValue(DEFAULT_ANGLE_TOLERANCE_DEG)
-        self.die_inv_angle_tol.setToolTip(
-            "Schedule semi-die angle must be within this tolerance of an inventory die's α after OD-band filtering."
-        )
-        self.die_inv_angle_tol.valueChanged.connect(self._on_die_inventory_tolerance_changed)
-        tol_layout.addWidget(tol_match_lbl)
-        tol_layout.addWidget(self.die_inv_angle_tol)
-        tol_layout.addStretch(1)
-        die_right.addWidget(tol_row)
         die_btn_row = QWidget()
         die_btn_layout = QHBoxLayout(die_btn_row)
         die_btn_layout.setContentsMargins(0, 0, 0, 0)
@@ -1313,38 +1420,38 @@ class TubingMaster(QMainWindow):
         self.die_inv_add_btn.clicked.connect(self._die_inventory_add_row)
         self.die_inv_remove_btn = QPushButton("Remove selected row")
         self.die_inv_remove_btn.clicked.connect(self._die_inventory_remove_selected_row)
-        self.die_inv_snap_btn = QPushButton("Snap semi-die α to inventory (OD band)")
+        self.die_inv_snap_btn = QPushButton("Snap semi-die α to inventory (die bore)")
         self.die_inv_snap_btn.setToolTip(
             "For each drawing pass, set the schedule semi-die angle to the inventory α of the die "
-            "whose OD range contains that pass's entry OD and whose α is closest to the current value."
+            "whose ID band fits that pass's die size (exit OD) and whose α is closest to the current value."
         )
         self.die_inv_snap_btn.clicked.connect(self._die_inventory_snap_semi_die_angles)
+        self.die_inv_import_btn = QPushButton("Import from Excel…")
+        self.die_inv_import_btn.setToolTip(
+            "Add dies from an .xlsx sheet with a header row (Name, Semi-die angle α, ID min, ID max, Die OD, "
+            "Bearing length, Material, Supplier, Part no., In stock, Quantity, Notes — any subset, common aliases accepted)."
+        )
+        self.die_inv_import_btn.clicked.connect(self._die_inventory_import_excel)
+        die_template_btn = QPushButton("Excel template…")
+        die_template_btn.setToolTip("Save an .xlsx with the expected die columns to fill in and import.")
+        die_template_btn.clicked.connect(self._die_inventory_save_excel_template)
         die_btn_layout.addWidget(self.die_inv_add_btn)
+        die_btn_layout.addWidget(self.die_inv_import_btn)
+        die_btn_layout.addWidget(die_template_btn)
         die_btn_layout.addWidget(self.die_inv_remove_btn)
         die_btn_layout.addWidget(self.die_inv_snap_btn)
         die_btn_layout.addStretch(1)
         die_right.addWidget(die_btn_row)
         self.die_inv_table = QTableWidget(0, _DIE_INV_COL_COUNT)
-        self.die_inv_table.setHorizontalHeaderLabels(
-            [
-                "Name",
-                "α (°)",
-                "OD min (mm)",
-                "OD max (mm)",
-                "Bearing Length (mm)",
-                "Material",
-                "Supplier",
-                "In stock",
-                "Quantity",
-                "Notes",
-            ]
-        )
         self.die_inv_table.setMinimumWidth(440)
         _dh = self.die_inv_table.horizontalHeader()
         _dh.setStretchLastSection(True)
         for _c in range(_DIE_INV_COL_NOTES):
             _dh.setSectionResizeMode(_c, QHeaderView.ResizeMode.ResizeToContents)
         _dh.setSectionResizeMode(_DIE_INV_COL_NOTES, QHeaderView.ResizeMode.Stretch)
+        self._die_custom_keys: list[str] = []
+        self._apply_die_columns()
+        self._install_plant_table_header_menu(self.die_inv_table, lambda: TABLE_DIES)
         self.die_inv_table.verticalHeader().setVisible(True)
         self.die_inv_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.die_inv_table.setAlternatingRowColors(True)
@@ -1359,7 +1466,7 @@ class TubingMaster(QMainWindow):
         self.die_inv_splitter.setSizes([360, 560])
         div.addWidget(self.die_inv_splitter, 1)
         self._update_die_inv_stock_badge()
-        tabs.addTab(die_inv_tab, "Die inventory")
+        self._die_inventory_page = die_inv_tab  # shown under Equipments & Consumables → Dies
 
         # --- Quotation (pricing from schedule + stock) ---
         quote_tab = QWidget()
@@ -1368,7 +1475,7 @@ class TubingMaster(QMainWindow):
         quote_layout.setSpacing(6)
         quote_intro = QLabel(
             "Combine incoming stock mass (annulus × length × density × price/kg) with charges for every "
-            "Pass schedule step (Incoming, drawing, annealing, straightening, sandblasting, …). "
+            "Pass schedule step (Incoming, drawing, annealing, straightening, sandblasting, cutting, cleaning, …). "
             "Unit costs and comments merge across schedule refreshes when step identity matches."
         )
         quote_intro.setWordWrap(True)
@@ -1516,6 +1623,8 @@ class TubingMaster(QMainWindow):
         self.quote_additional_cost.valueChanged.connect(self._on_quote_economic_inputs_changed)
         self.quote_currency.textChanged.connect(self._update_quote_stock_price_display)
         tabs.addTab(quote_tab, "Quotation")
+        tabs.insertTab(_TAB_INDEX_EQUIPMENTS, self._build_equipments_tab(), "Equipments && Consumables")
+        self._last_main_tab_index = tabs.currentIndex()
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
 
         self.tubing_cross_section_strip.installEventFilter(self)
@@ -1571,11 +1680,26 @@ class TubingMaster(QMainWindow):
         if self._strip_plot_calib == (th, h):
             return
         self._strip_plot_calib = (th, h)
-        self.pass_schedule_cross_section_strip.setFixedHeight(h)
+        self._set_pass_schedule_strip_height(h)
         if getattr(self, "opt_preview_cross_section_strip", None) is not None:
             self.opt_preview_cross_section_strip.setFixedHeight(h)
         if getattr(self, "fea_cross_section_strip", None) is not None:
             self.fea_cross_section_strip.setFixedHeight(h)
+        self._relayout_visible_figures()
+
+    def _set_pass_schedule_strip_height(self, h: int) -> None:
+        """Initial side-view height on Pass Schedule; once the user drags the splitter, their size wins."""
+        if self._pass_strip_user_sized:
+            return
+        sp = self.pass_schedule_splitter
+        total = sum(sp.sizes())
+        if total <= 0:
+            total = max(1, sp.height())
+        strip_h = max(self.pass_schedule_cross_section_strip.minimumHeight(), min(int(h), total - 200))
+        sp.setSizes([max(1, total - strip_h), strip_h])
+
+    def _on_pass_schedule_splitter_moved(self, _pos: int, _index: int) -> None:
+        self._pass_strip_user_sized = True
         self._relayout_visible_figures()
 
     def resizeEvent(self, event) -> None:
@@ -1583,6 +1707,7 @@ class TubingMaster(QMainWindow):
         self._strip_resize_timer.start()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._maybe_prompt_unsaved_equipment()
         for timer in (
             getattr(self, "_strip_resize_timer", None),
             getattr(self, "_strip_calibrate_timer", None),
@@ -1605,7 +1730,8 @@ class TubingMaster(QMainWindow):
         """While Pass Schedule, Optimization, or FEA is visible, keep strip height in sync when the tab resizes."""
         idx = self.tabs.currentIndex()
         if idx == _TAB_INDEX_PASS_SCHEDULE:
-            strip = self.pass_schedule_cross_section_strip
+            # The splitter keeps the user's table / side-view proportion when the window resizes.
+            return
         elif idx == _TAB_INDEX_OPTIMIZATION:
             strip = getattr(self, "opt_preview_cross_section_strip", None)
         elif idx == _TAB_INDEX_FEA:
@@ -1635,6 +1761,17 @@ class TubingMaster(QMainWindow):
         if not self._did_fit_to_screen:
             self._did_fit_to_screen = True
             QTimer.singleShot(0, self._fit_window_to_available_screen)
+            QTimer.singleShot(0, self._set_initial_tubing_project_split)
+
+    def _set_initial_tubing_project_split(self) -> None:
+        """Start with the controls at their minimum height and give the rest of the page to the side view."""
+        sp = self.tubing_project_splitter
+        total = sum(sp.sizes())
+        if total <= 0:
+            return
+        top_h = self.tubing_project_top_scroll.widget().minimumSizeHint().height()
+        top_h = min(top_h, total - self.tubing_cross_section_strip.minimumHeight())
+        sp.setSizes([top_h, max(1, total - top_h)])
 
     def _fit_window_to_available_screen(self) -> None:
         """Size and center the window to fit the current screen’s available work area (user-resizable afterward)."""
@@ -1756,6 +1893,28 @@ class TubingMaster(QMainWindow):
         if le is not None:
             le.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+    def _fill_protective_gas_combo(self, cb: QComboBox, gas_raw: str, *, with_other: bool) -> None:
+        """"—", the plant's protective gases (Equipments & Consumables tab), optionally Other… at the end."""
+        from tubing_master.plant_equipment import detail_fields, details_tooltip, load_gas_details, load_protective_gases
+
+        gas_details = load_gas_details()
+        fields = detail_fields(TABLE_GASES) if gas_details else []
+        cb.blockSignals(True)
+        try:
+            cb.clear()
+            cb.addItem("—")
+            for g in load_protective_gases():
+                cb.addItem(g)
+                tip = details_tooltip(gas_details.get(g.lower(), {}), fields) if fields else ""
+                if tip:
+                    cb.setItemData(cb.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+            if with_other:
+                cb.addItem(_EQUIPMENT_OTHER_LABEL, _EQUIPMENT_OTHER_DATA)
+            self._set_protective_gas_combo_from_saved(cb, gas_raw)
+        finally:
+            cb.blockSignals(False)
+        cb.setProperty("committed_index", cb.currentIndex())
+
     def _set_protective_gas_combo_from_saved(self, cb: QComboBox, gas_raw: str) -> None:
         g = (gas_raw or "").strip()
         if not g:
@@ -1769,10 +1928,65 @@ class TubingMaster(QMainWindow):
         cb.insertItem(1, g)
         cb.setCurrentIndex(1)
 
-    def _pass_schedule_row_is_draw_pass(self, row: int) -> bool:
-        """True when this schedule row is a drawing pass (positive area reduction)."""
+    def _default_drawing_process_kind(self) -> str:
+        """Default per-pass drawing kind derived from Tubing Project Drawing Method."""
+        if getattr(self, "drawing_method_combo", None) is None:
+            return "sink_drawing"
+        k = drawing_kind_from_method(self.drawing_method_combo.currentText())
+        return k if k != "drawing" else "sink_drawing"
+
+    def _preferred_area_reduction_fraction(self) -> float:
+        spin = getattr(self, "preferred_area_reduction_spin", None)
+        if spin is None:
+            return 0.10
+        return float(max(0.001, min(0.9999, spin.value() / 100.0)))
+
+    def _active_drawing_kind_at_or_before(self, row: int) -> str:
+        """Process type (drawing method or Reducer) carried from the nearest preceding pass row."""
+        for r in range(row - 1, _PASS_SCHEDULE_INCOMING_ROW, -1):
+            k = self._pass_schedule_row_kind(r)
+            if is_reducing_process_kind(k) and self._pass_row_area_reduction_fraction(r) > 0:
+                return k if k != "drawing" else self._default_drawing_process_kind()
+        return self._default_drawing_process_kind()
+
+    def _sync_drawing_method_combo_from_schedule(self) -> None:
+        """Hidden project drawing method follows the first drawing pass on the schedule."""
+        combo = getattr(self, "drawing_method_combo", None)
+        if combo is None:
+            return
+        first: str | None = None
+        for row in range(1, self.table.rowCount()):
+            k = self._pass_schedule_row_kind(row)
+            if is_drawing_process_kind(k) and k != "drawing" and self._pass_row_area_reduction_fraction(row) > 0:
+                first = k
+                break
+        if first is None:
+            return
+        for i in range(combo.count()):
+            if drawing_kind_from_method(combo.itemText(i)) == first:
+                if combo.currentIndex() != i:
+                    combo.blockSignals(True)
+                    try:
+                        combo.setCurrentIndex(i)
+                    finally:
+                        combo.blockSignals(False)
+                self._last_project_drawing_kind = first
+                return
+
+    def _is_sink_for_schedule_row(self, row: int) -> bool:
+        """True when ``row`` uses rodless sink drawing (no mandrel/plug)."""
+        method = self.drawing_method_combo.currentText() if getattr(self, "drawing_method_combo", None) else ""
+        if self._is_pass_schedule_incoming_row(row):
+            return self._is_sink_drawing_method()
         kind = self._pass_schedule_row_kind(row)
-        if kind and is_auxiliary_process_kind(kind):
+        return is_sink_process_kind(kind, fallback_method=method)
+
+    def _pass_schedule_row_is_draw_pass(self, row: int) -> bool:
+        """True when this schedule row reduces tube size (drawing method or Reducer with r > 0)."""
+        if self._is_pass_schedule_incoming_row(row):
+            return False
+        kind = self._pass_schedule_row_kind(row)
+        if kind and is_geometry_holding_process_kind(kind):
             return False
         return self._pass_row_area_reduction_fraction(row) > 0.0
 
@@ -1785,10 +1999,14 @@ class TubingMaster(QMainWindow):
         if self._is_pass_schedule_incoming_row(row):
             return "reducer"
         r = self._pass_row_area_reduction_fraction(row)
+        if r > 0:
+            return self._default_drawing_process_kind()
         return normalize_process_kind(None, area_reduction=r)
 
     def _set_pass_schedule_row_kind(self, row: int, kind: str) -> None:
         k = normalize_process_kind(kind, area_reduction=self._pass_row_area_reduction_fraction(row))
+        if k == "drawing":
+            k = self._default_drawing_process_kind()
         h = self.table.verticalHeaderItem(row)
         if h is None:
             h = QTableWidgetItem("")
@@ -1812,11 +2030,12 @@ class TubingMaster(QMainWindow):
         r: float = 0.0,
         alpha_deg: float = 12.0,
         mu: float = 0.06,
+        lubricant: str = "",
     ) -> None:
         """Install editable area-reduction / α / lubricant widgets for any process kind."""
         self._set_pass_row_area_reduction_spin_programmatic(row, float(r))
         self._set_pass_row_semi_die_angle_spin_programmatic(row, float(alpha_deg))
-        self._set_pass_row_lubricant_combo_programmatic(row, float(mu))
+        self._set_pass_row_lubricant_combo_programmatic(row, float(mu), lubricant)
 
     def _configure_pass_schedule_row(self, row: int, p: Dict[str, Any] | None = None) -> None:
         """Fill one schedule row from a pass/process dict (drawing or auxiliary). All fields editable."""
@@ -1826,13 +2045,17 @@ class TubingMaster(QMainWindow):
         except (TypeError, ValueError):
             r_raw = 0.0
         kind = normalize_process_kind(src.get("kind"), area_reduction=r_raw)
+        if kind == "drawing":
+            kind = self._default_drawing_process_kind()
         self._set_pass_schedule_row_kind(row, kind)
 
         self.table.setItem(row, _COL_OUTPUT_OD, self._centered_table_item("—"))
         self.table.setItem(row, _COL_OUTPUT_ID, self._centered_table_item("—"))
 
-        if kind == "drawing":
-            r = r_raw if r_raw > 0 else 0.12
+        if is_drawing_process_kind(kind):
+            r = r_raw if r_raw > 0 else self._preferred_area_reduction_fraction()
+        elif is_geometry_holding_process_kind(kind):
+            r = 0.0
         else:
             r = max(0.0, r_raw)
         try:
@@ -1847,13 +2070,33 @@ class TubingMaster(QMainWindow):
             a = 12.0
         if mu <= 0.0:
             mu = 0.06
-        self._install_pass_schedule_mechanics(row, r=r, alpha_deg=a, mu=mu)
+        self._install_pass_schedule_mechanics(
+            row, r=r, alpha_deg=a, mu=mu, lubricant=str(src.get("lubricant", "") or "")
+        )
+        self._set_pass_row_die(row, None)
+        die = src.get("die")
+        if r > 0.0 and isinstance(die, dict) and float(die.get("size_mm", 0.0) or 0.0) > 0.0:
+            self._set_pass_row_die(row, dict(die))
+            self._set_pass_cell_user_set(row, _COL_AREA_REDUCTION)
         self._set_mandrel_plug_placeholder(row)
 
         self._set_pass_schedule_process_cells(row, {**src, "kind": kind})
+        if is_geometry_holding_process_kind(kind):
+            self._blank_pass_schedule_holding_row_cells(row)
+
+    def _blank_pass_schedule_holding_row_cells(self, row: int) -> None:
+        """Annealing / Straightening / Sandblasting / Cutting / Cleaning lines show no size, die, lubricant or mandrel data."""
+        for col in (_COL_OUTPUT_OD, _COL_OUTPUT_ID, _COL_AREA_REDUCTION, _COL_SEMI_DIE_ANGLE, _COL_LUBRICANT):
+            self.table.removeCellWidget(row, col)
+            self.table.setItem(row, col, self._centered_table_item("", read_only=True))
+
+    def _blank_pass_schedule_heat_treatment_cells(self, row: int) -> None:
+        for col in (_COL_PS_TEMPERATURE, _COL_PS_TIME, _COL_PS_PROTECTIVE_GAS):
+            self.table.removeCellWidget(row, col)
+            self.table.setItem(row, col, self._centered_table_item("", read_only=True))
 
     def _set_pass_schedule_process_cells(self, row: int, p: Dict[str, Any] | None = None) -> None:
-        """Temperature/time/gas, equipment & notes — editable for every process kind."""
+        """Equipment & notes for every process; Temperature / Time / Protective Gas only on Annealing lines."""
         src = p or {}
         self._clear_pass_schedule_ht_widgets(row)
 
@@ -1863,6 +2106,11 @@ class TubingMaster(QMainWindow):
         temp_val = self._parse_schedule_saved_int(src.get("temperature"), def_temp)
         time_val = self._parse_schedule_saved_int(src.get("time"), def_time)
         gas_raw = str(src.get("protective_gas", "") or "").strip()
+        try:
+            _r_src = float(src.get("r", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            _r_src = 0.0
+        has_ht = normalize_process_kind(src.get("kind"), area_reduction=_r_src) == "annealing"
 
         sb_t = QSpinBox()
         sb_t.setRange(50, 1300)
@@ -1872,7 +2120,7 @@ class TubingMaster(QMainWindow):
         sb_t.setValue(temp_val)
         sb_t.setToolTip(
             f"Process temperature (°C); default {def_temp} °C for {mat}. "
-            "Adjust with the spin buttons — verify against your qualified procedures."
+            "Type a value or use the spin buttons; a change here carries to later lines until a line you changed yourself."
         )
         self._style_pass_schedule_spinbox(sb_t)
 
@@ -1889,25 +2137,251 @@ class TubingMaster(QMainWindow):
 
         cb = QComboBox()
         cb.setMinimumHeight(22)
-        for lab in _PROTECTIVE_GAS_OPTIONS:
-            cb.addItem(lab)
-        self._set_protective_gas_combo_from_saved(cb, gas_raw)
-        cb.setToolTip("Protective atmosphere for this step (preset list).")
+        self._fill_protective_gas_combo(cb, gas_raw, with_other=True)
+        cb.setToolTip("Protective atmosphere (Equipments & Consumables tab); choose Other… to add one.")
 
-        sb_t.valueChanged.connect(lambda _v, r=row: self._on_ht_temperature_value_changed(r))
-        sb_tm.valueChanged.connect(lambda _v, r=row: self._on_ht_time_value_changed(r))
-        cb.activated.connect(lambda _i, r=row: self._on_ht_gas_combo_activated(r))
+        sb_t.valueChanged.connect(
+            lambda _v, w=sb_t, r=row: self._on_ht_temperature_value_changed(
+                self._row_for_schedule_cell_widget(w, _COL_PS_TEMPERATURE, r)
+            )
+        )
+        sb_tm.valueChanged.connect(
+            lambda _v, w=sb_tm, r=row: self._on_ht_time_value_changed(
+                self._row_for_schedule_cell_widget(w, _COL_PS_TIME, r)
+            )
+        )
+        cb.activated.connect(
+            lambda _i, w=cb, r=row: self._on_ht_gas_combo_activated(
+                self._row_for_schedule_cell_widget(w, _COL_PS_PROTECTIVE_GAS, r)
+            )
+        )
 
-        self.table.setCellWidget(row, _COL_PS_TEMPERATURE, sb_t)
-        self.table.setCellWidget(row, _COL_PS_TIME, sb_tm)
-        self.table.setCellWidget(row, _COL_PS_PROTECTIVE_GAS, cb)
+        if has_ht:
+            self.table.setCellWidget(row, _COL_PS_TEMPERATURE, sb_t)
+            self.table.setCellWidget(row, _COL_PS_TIME, sb_tm)
+            self.table.setCellWidget(row, _COL_PS_PROTECTIVE_GAS, cb)
+        else:
+            self._blank_pass_schedule_heat_treatment_cells(row)
 
-        self.table.setItem(
+        self._set_schedule_row_equipment(
             row,
-            _COL_PS_EQUIPMENT,
-            self._schedule_process_item(str(src.get("equipment", "") or "")),
+            str(src.get("equipment", "") or ""),
+            kind=normalize_process_kind(src.get("kind"), area_reduction=_r_src),
         )
         self.table.setItem(row, _COL_PS_NOTES, self._schedule_process_item(str(src.get("notes", "") or "")))
+
+    def _set_schedule_row_equipment(self, row: int, name: str, *, kind: str | None = None) -> None:
+        """Equipment column: plant list for the row's process type, a blank choice, and Other… at the end."""
+        from tubing_master.plant_equipment import (
+            detail_fields,
+            details_tooltip,
+            equipment_category_for_kind,
+            equipment_choices_for_kind,
+            load_equipment_details,
+        )
+
+        if kind is None:
+            kind = self._pass_schedule_row_kind(row)
+        if kind == "drawing":
+            kind = self._default_drawing_process_kind()
+        name = str(name or "").strip()
+        was_blocked = self.table.blockSignals(True)
+        try:
+            self.table.removeCellWidget(row, _COL_PS_EQUIPMENT)
+            self.table.setItem(row, _COL_PS_EQUIPMENT, self._centered_table_item("", read_only=True))
+        finally:
+            self.table.blockSignals(was_blocked)
+        cb = QComboBox()
+        cb.setMinimumHeight(22)
+        cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        cb.addItem("—", "")
+        choices = equipment_choices_for_kind(kind)
+        if name and not any(c.lower() == name.lower() for c in choices):
+            cb.addItem(name, name)
+        details = load_equipment_details().get(equipment_category_for_kind(kind), {})
+        eq_fields = detail_fields(TABLE_EQUIPMENT)
+        for c in choices:
+            cb.addItem(c, c)
+            tip = details_tooltip(details.get(c.lower(), {}), eq_fields)
+            if tip:
+                cb.setItemData(cb.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        cb.addItem(_EQUIPMENT_OTHER_LABEL, _EQUIPMENT_OTHER_DATA)
+        idx = self._equipment_combo_index(cb, name)
+        cb.setCurrentIndex(max(idx, 0))
+        cb.setProperty("committed_index", max(idx, 0))
+        cb.setToolTip(f"Equipment for {process_kind_display_label(kind)}; choose Other… to add a new one.")
+        cb.activated.connect(
+            lambda _i, w=cb, r=row: self._on_schedule_equipment_activated(
+                self._row_for_schedule_cell_widget(w, _COL_PS_EQUIPMENT, r)
+            )
+        )
+        self.table.setCellWidget(row, _COL_PS_EQUIPMENT, cb)
+
+    @staticmethod
+    def _equipment_combo_index(cb: QComboBox, name: str) -> int:
+        key = str(name or "").strip().lower()
+        return next((i for i in range(cb.count()) if str(cb.itemData(i) or "").lower() == key), -1)
+
+    def _set_schedule_row_equipment_value(self, row: int, name: str) -> None:
+        """Select ``name`` in the row's existing Equipment dropdown; rebuild it only if the name is missing."""
+        cb = self.table.cellWidget(row, _COL_PS_EQUIPMENT)
+        idx = self._equipment_combo_index(cb, name) if isinstance(cb, QComboBox) else -1
+        if idx < 0:
+            self._set_schedule_row_equipment(row, name)
+            return
+        cb.blockSignals(True)
+        cb.setCurrentIndex(idx)
+        cb.blockSignals(False)
+        cb.setProperty("committed_index", idx)
+
+    def _on_schedule_equipment_activated(self, row: int) -> None:
+        from tubing_master.plant_equipment import add_plant_equipment, equipment_known_for_kind
+
+        cb = self.table.cellWidget(row, _COL_PS_EQUIPMENT)
+        if not isinstance(cb, QComboBox):
+            return
+        if cb.currentData() == _EQUIPMENT_OTHER_DATA:
+            kind = self._pass_schedule_row_kind(row)
+            name, ok = QInputDialog.getText(
+                self,
+                "Other equipment",
+                f"New equipment for {process_kind_display_label(kind)}:\n"
+                "(it is added to the plant equipment list for this process type)",
+            )
+            name = (name or "").strip()
+            if not ok or not name:
+                prev = cb.property("committed_index")
+                cb.setCurrentIndex(int(prev) if prev is not None else 0)
+                return
+            if not equipment_known_for_kind(kind, name) and not add_plant_equipment(kind, name):
+                QMessageBox.warning(
+                    self,
+                    "Other equipment",
+                    f"“{name}” cannot be used for {process_kind_display_label(kind)}.",
+                )
+                prev = cb.property("committed_index")
+                cb.setCurrentIndex(int(prev) if prev is not None else 0)
+                return
+            self._set_schedule_row_equipment(row, name, kind=kind)
+            self._refresh_schedule_equipment_combos()
+        else:
+            cb.setProperty("committed_index", cb.currentIndex())
+        self._on_pass_cell_user_edit(row, _COL_PS_EQUIPMENT)
+
+    def _refresh_schedule_equipment_combos(self) -> None:
+        """Rebuild Equipment dropdowns (e.g. after the plant list changed), keeping each row's choice."""
+        for row in range(self.table.rowCount()):
+            if isinstance(self.table.cellWidget(row, _COL_PS_EQUIPMENT), QComboBox):
+                self._set_schedule_row_equipment(row, self._schedule_row_equipment_text(row))
+
+    # --- Column propagation: one rule for every editable column ---------------------------------
+    # A value the user sets on a line carries down to the later lines of the same lane (pass lines
+    # or between-pass lines) that show that column, stopping at the first line the user set there.
+
+    def _pass_cell_user_set_columns(self, row: int) -> set[int]:
+        h = self.table.verticalHeaderItem(row)
+        return set(h.data(_CELL_USER_SET_ROLE) or ()) if h is not None else set()
+
+    def _pass_cell_user_set(self, row: int, col: int) -> bool:
+        return col in self._pass_cell_user_set_columns(row)
+
+    def _set_pass_cell_user_set(self, row: int, col: int, on: bool = True) -> None:
+        h = self.table.verticalHeaderItem(row)
+        if h is None:
+            h = QTableWidgetItem("")
+            self.table.setVerticalHeaderItem(row, h)
+        cols = self._pass_cell_user_set_columns(row)
+        cols = cols | {col} if on else cols - {col}
+        h.setData(_CELL_USER_SET_ROLE, sorted(cols) or None)
+
+    def _pass_cell_value(self, row: int, col: int) -> Any:
+        if col == _COL_AREA_REDUCTION:
+            return self._pass_row_area_reduction_fraction(row)
+        if col == _COL_LUBRICANT:
+            return self._pass_row_lubricant_name(row), self._pass_row_friction_mu(row)
+        if col == _COL_PS_TEMPERATURE:
+            return self._pass_row_ht_temperature_int(row)
+        if col == _COL_PS_TIME:
+            return self._pass_row_ht_time_int(row)
+        if col == _COL_PS_PROTECTIVE_GAS:
+            return self._pass_row_ht_gas_selection_text(row)
+        return self._schedule_row_equipment_text(row)
+
+    def _set_pass_cell_value(self, row: int, col: int, value: Any) -> None:
+        """Write ``value`` without it counting as a user edit (no handlers, no refresh)."""
+        if col == _COL_AREA_REDUCTION:
+            w = self.table.cellWidget(row, col)
+            if isinstance(w, QDoubleSpinBox):
+                w.blockSignals(True)
+                w.setValue(float(max(0.0, min(0.9999, value))))
+                w.blockSignals(False)
+        elif col == _COL_LUBRICANT:
+            self._set_pass_row_lubricant_combo_programmatic(row, value[1], value[0])
+        elif col == _COL_PS_TEMPERATURE:
+            self._set_ht_temperature_programmatic(row, value)
+        elif col == _COL_PS_TIME:
+            self._set_ht_time_programmatic(row, value)
+        elif col == _COL_PS_PROTECTIVE_GAS:
+            self._set_ht_gas_programmatic(row, value)
+        else:
+            self._set_schedule_row_equipment_value(row, value)
+
+    def _pass_cell_propagation_rows(self, start_row: int, col: int) -> list[int]:
+        """Later lines that inherit ``start_row``'s ``col``: same lane, column shown, before a user-set line."""
+        is_pass = self._pass_schedule_row_is_draw_pass(start_row)
+        out: list[int] = []
+        for r2 in range(start_row + 1, self.table.rowCount()):
+            if self._is_pass_schedule_incoming_row(r2) or self._pass_schedule_row_is_draw_pass(r2) != is_pass:
+                continue
+            if self.table.cellWidget(r2, col) is None:
+                continue
+            if self._pass_cell_user_set(r2, col):
+                break
+            out.append(r2)
+        return out
+
+    def _propagate_pass_cell_after_row(self, start_row: int, col: int) -> None:
+        from tubing_master.plant_equipment import equipment_known_for_kind
+
+        if self._is_pass_schedule_incoming_row(start_row):
+            return
+        value = self._pass_cell_value(start_row, col)
+        was_blocked = self.table.blockSignals(True)
+        try:
+            for r2 in self._pass_cell_propagation_rows(start_row, col):
+                if (
+                    col == _COL_PS_EQUIPMENT
+                    and value
+                    and not equipment_known_for_kind(self._pass_schedule_row_kind(r2), value)
+                ):
+                    continue
+                self._set_pass_cell_value(r2, col, value)
+        finally:
+            self.table.blockSignals(was_blocked)
+
+    def _on_pass_cell_user_edit(self, row: int, col: int) -> None:
+        """The user changed ``col`` on ``row``: remember it, carry it down, refresh once."""
+        if row < 0 or row >= self.table.rowCount():
+            return
+        self._set_pass_cell_user_set(row, col)
+        self._schedule_edits_locked = True
+        self._propagate_pass_cell_after_row(row, col)
+        self._refresh_schedule_visuals()
+
+    def _commit_dialog_pass_cells(self, row: int) -> None:
+        """Heat treatment / equipment chosen in Edit or Insert Process count as the user's own and carry down."""
+        for col in (_COL_PS_TEMPERATURE, _COL_PS_TIME, _COL_PS_PROTECTIVE_GAS, _COL_PS_EQUIPMENT):
+            self._set_pass_cell_user_set(row, col, False)
+            if self.table.cellWidget(row, col) is not None:
+                self._set_pass_cell_user_set(row, col)
+                self._propagate_pass_cell_after_row(row, col)
+
+    def _row_for_schedule_cell_widget(self, widget: QWidget, col: int, fallback: int = -1) -> int:
+        """Resolve the current Pass Schedule row for ``widget`` after row inserts/removals."""
+        for r in range(self.table.rowCount()):
+            if self.table.cellWidget(r, col) is widget:
+                return r
+        return fallback
 
     def _clear_area_reduction_cell(self, row: int) -> None:
         self.table.removeCellWidget(row, _COL_AREA_REDUCTION)
@@ -1934,22 +2408,30 @@ class TubingMaster(QMainWindow):
     def _set_pass_row_area_reduction_spin(self, row: int, r: float) -> None:
         """Area reduction column as QDoubleSpinBox with up/down steppers."""
         self._clear_area_reduction_cell(row)
-        sb = QDoubleSpinBox()
+        sb = _FractionPercentSpinBox()
         sb.setRange(0.0, 0.9999)
-        sb.setDecimals(4)
         sb.setSingleStep(0.001)
         sb.setKeyboardTracking(False)
         ru = float(max(0.0, min(0.9999, r)))
         sb.setValue(ru)
         sb.setToolTip(
-            "Per-pass annulus area reduction fraction r (0–1). Use spin buttons or type a value. "
-            f"Typical optimization bounds: {OPT_SCHEDULE_MIN_PER_PASS_R:.2f}–{OPT_SCHEDULE_MAX_PER_PASS_R:.2f}."
+            "Per-pass annulus area reduction (%). Use spin buttons (0.1 % steps) or type a value; "
+            "a change here carries to later drawing passes until a line you changed yourself. "
+            f"Typical optimization bounds: {OPT_SCHEDULE_MIN_PER_PASS_R * 100:.0f}–"
+            f"{OPT_SCHEDULE_MAX_PER_PASS_R * 100:.0f} %."
         )
         self._style_pass_schedule_double_spinbox(sb)
-        sb.valueChanged.connect(lambda _v, rrow=row: self._on_pass_schedule_area_reduction_changed(rrow))
+        sb.valueChanged.connect(
+            lambda _v, w=sb, rrow=row: self._on_pass_schedule_area_reduction_changed(
+                self._row_for_schedule_cell_widget(w, _COL_AREA_REDUCTION, rrow)
+            )
+        )
         self.table.setCellWidget(row, _COL_AREA_REDUCTION, sb)
 
     def _set_pass_row_area_reduction_spin_programmatic(self, row: int, r: float) -> None:
+        # Fit, propagation, dialogs… set r directly; the chosen die no longer applies then.
+        if not self._die_size_applying and abs(self._pass_row_area_reduction_fraction(row) - float(r)) > 1e-9:
+            self._set_pass_row_die(row, None)
         self._area_reduction_programmatic = True
         try:
             self._set_pass_row_area_reduction_spin(row, r)
@@ -1959,15 +2441,23 @@ class TubingMaster(QMainWindow):
     def _on_pass_schedule_area_reduction_changed(self, row: int) -> None:
         if self._area_reduction_programmatic:
             return
+        self._set_pass_row_die(row, None)
         if self._is_pass_schedule_incoming_row(row):
             # Incoming is not a drawing pass — keep r at 0.
             self._set_pass_row_area_reduction_spin_programmatic(row, 0.0)
             return
         self.table.blockSignals(True)
         try:
-            if self._pass_row_area_reduction_fraction(row) > 0:
-                self._set_pass_schedule_row_kind(row, "drawing")
+            new_r = self._pass_row_area_reduction_fraction(row)
+            if new_r > 0:
+                self._schedule_edits_locked = True
+                cur_k = self._pass_schedule_row_kind(row)
+                if not is_reducing_process_kind(cur_k):
+                    self._set_pass_schedule_row_kind(row, self._active_drawing_kind_at_or_before(row))
             self._set_pass_schedule_process_cells(row, self._pass_schedule_row_to_dict(row))
+            self._set_pass_cell_user_set(row, _COL_AREA_REDUCTION)
+            if new_r > 0:
+                self._propagate_pass_cell_after_row(row, _COL_AREA_REDUCTION)
         finally:
             self.table.blockSignals(False)
         self._restore_pass_table_vertical_labels_from_cells()
@@ -1984,122 +2474,22 @@ class TubingMaster(QMainWindow):
         self.table.removeCellWidget(row, _COL_SEMI_DIE_ANGLE)
 
     def _pass_row_semi_die_angle_deg(self, row: int) -> float:
-        """Semi-die angle α (°) in column 3 (spinbox or legacy table item)."""
-        w = self.table.cellWidget(row, _COL_SEMI_DIE_ANGLE)
-        if isinstance(w, QDoubleSpinBox):
-            return float(w.value())
-        it = self.table.item(row, _COL_SEMI_DIE_ANGLE)
-        if it is not None:
-            try:
-                return float(it.text().strip())
-            except ValueError:
-                pass
-        return 12.0
+        """Semi-die angle α (°) of the row; the Die Size column shows the die, α is kept on the row."""
+        return self._table_pass_row_semi_die_angle_deg(self.table, row)
 
     def _set_pass_row_semi_die_angle_spin(self, row: int, alpha_deg: float) -> None:
-        """Semi-die angle column as QDoubleSpinBox with up/down steppers."""
+        """Store α on the row (it is set by Edit Process or Snap to inventory, not typed in the table)."""
+        h = self.table.verticalHeaderItem(row)
+        if h is None:
+            h = QTableWidgetItem("")
+            self.table.setVerticalHeaderItem(row, h)
+        h.setData(_ALPHA_ROLE, float(max(0.5, min(45.0, alpha_deg))))
         self._clear_semi_die_angle_cell(row)
-        sb = QDoubleSpinBox()
-        sb.setRange(0.5, 45.0)
-        sb.setDecimals(2)
-        sb.setSingleStep(0.5)
-        sb.setSuffix(" °")
-        sb.setKeyboardTracking(False)
-        av = float(max(0.5, min(45.0, alpha_deg)))
-        sb.setValue(av)
-        sb.setToolTip(
-            "Semi-die angle α (degrees). Use spin buttons or type a value — typical scheduling range ~6–18° "
-            "(see Optimization tab bounds). Like lubricant: pass 1 updates later draw passes; a later pass that "
-            "differs from the previous may ask for confirmation."
-        )
-        self._style_pass_schedule_double_spinbox(sb)
-        sb.valueChanged.connect(lambda _v, rrow=row: self._on_semi_die_angle_value_changed(rrow))
-        self.table.setCellWidget(row, _COL_SEMI_DIE_ANGLE, sb)
+        if self.table.item(row, _COL_SEMI_DIE_ANGLE) is None:
+            self.table.setItem(row, _COL_SEMI_DIE_ANGLE, self._centered_table_item("", read_only=True))
 
     def _set_pass_row_semi_die_angle_spin_programmatic(self, row: int, alpha_deg: float) -> None:
-        self._semi_die_angle_programmatic = True
-        try:
-            self._set_pass_row_semi_die_angle_spin(row, alpha_deg)
-        finally:
-            self._semi_die_angle_programmatic = False
-
-    def _set_semi_die_angle_spin_value_programmatic(self, row: int, alpha_deg: float) -> None:
-        """Update semi-die spinbox value without treating it as a user edit (revert after confirmation)."""
-        self._semi_die_angle_programmatic = True
-        try:
-            w = self.table.cellWidget(row, _COL_SEMI_DIE_ANGLE)
-            if isinstance(w, QDoubleSpinBox):
-                w.blockSignals(True)
-                w.setValue(float(max(0.5, min(45.0, alpha_deg))))
-                w.blockSignals(False)
-        finally:
-            self._semi_die_angle_programmatic = False
-
-    def _propagate_semi_die_angle_to_draw_passes_from(
-        self, alpha_deg: float, draw_rows: list[int], *, start_index: int
-    ) -> None:
-        """Mirror semi-die angle α to subsequent draw rows (same pattern as lubricant / heat treatment)."""
-        self._semi_die_angle_programmatic = True
-        try:
-            av = float(max(0.5, min(45.0, alpha_deg)))
-            for j in range(start_index, len(draw_rows)):
-                rw = draw_rows[j]
-                w = self.table.cellWidget(rw, _COL_SEMI_DIE_ANGLE)
-                if isinstance(w, QDoubleSpinBox):
-                    w.blockSignals(True)
-                    w.setValue(av)
-                    w.blockSignals(False)
-        finally:
-            self._semi_die_angle_programmatic = False
-
-    def _on_semi_die_angle_value_changed(self, row: int) -> None:
-        """First draw pass: mirror semi-die angle to later passes. Later passes: confirm if different from previous."""
-        if self._semi_die_angle_programmatic:
-            return
-        draw_rows = self._draw_row_indices()
-        if row not in draw_rows:
-            self._refresh_schedule_visuals()
-            return
-        pos = draw_rows.index(row)
-        new_a = self._pass_row_semi_die_angle_deg(row)
-
-        if pos == 0:
-            self._propagate_semi_die_angle_to_draw_passes_from(new_a, draw_rows, start_index=1)
-            self._refresh_schedule_visuals()
-            return
-
-        prev_a = self._pass_row_semi_die_angle_deg(draw_rows[pos - 1])
-        if abs(new_a - prev_a) < 1e-6:
-            self._refresh_schedule_visuals()
-            return
-
-        mb = QMessageBox(self)
-        mb.setIcon(QMessageBox.Icon.Question)
-        mb.setWindowTitle("Semi-die angle change")
-        mb.setText(
-            f"Pass {pos + 1} uses a different semi-die angle than the previous draw pass.\n\n"
-            f"Previous pass: {prev_a:.2f}°\n"
-            f"This pass: {new_a:.2f}°"
-        )
-        mb.setInformativeText(
-            "Yes — this change is intentional: keep it and apply this angle to all later passes too.\n"
-            "No — revert this row to match the previous pass."
-        )
-        yes_btn = mb.addButton("Yes, intentional", QMessageBox.ButtonRole.AcceptRole)
-        mb.addButton("No, match previous pass", QMessageBox.ButtonRole.RejectRole)
-        mb.exec()
-        clicked = mb.clickedButton()
-        if clicked is None or clicked != yes_btn:
-            self._set_semi_die_angle_spin_value_programmatic(row, prev_a)
-        else:
-            self._propagate_semi_die_angle_to_draw_passes_from(new_a, draw_rows, start_index=pos + 1)
-        self._refresh_schedule_visuals()
-
-    def _commit_pass_schedule_semi_die_angle_edits(self) -> None:
-        for row in range(self.table.rowCount()):
-            w = self.table.cellWidget(row, _COL_SEMI_DIE_ANGLE)
-            if isinstance(w, QDoubleSpinBox):
-                w.interpretText()
+        self._set_pass_row_semi_die_angle_spin(row, alpha_deg)
 
     def _clear_mandrel_plug_cell(self, row: int) -> None:
         self.table.removeCellWidget(row, _COL_MANDREL_PLUG)
@@ -2150,7 +2540,7 @@ class TubingMaster(QMainWindow):
 
     def _pass_row_mandrel_plug_mm_display(self, row: int) -> str:
         """Mandrel/plug value from Pass schedule column (spinbox or placeholder) — drives Process BOM."""
-        if self._is_sink_drawing_method():
+        if self._is_sink_for_schedule_row(row):
             return "—"
         w = self.table.cellWidget(row, _COL_MANDREL_PLUG)
         if isinstance(w, QDoubleSpinBox):
@@ -2178,7 +2568,7 @@ class TubingMaster(QMainWindow):
         row = _PASS_SCHEDULE_INCOMING_ROW
         src = dict(p or {})
         kind = normalize_process_kind(src.get("kind") or "reducer", area_reduction=0.0)
-        if kind == "drawing":
+        if is_drawing_process_kind(kind):
             kind = "reducer"
         try:
             a = float(src.get("alpha_deg", 12.0) or 12.0)
@@ -2193,9 +2583,11 @@ class TubingMaster(QMainWindow):
         if mu <= 0.0:
             mu = 0.06
         self._install_pass_schedule_mechanics(row, r=0.0, alpha_deg=a, mu=mu)
+        self._clear_area_reduction_cell(row)
+        self.table.setItem(row, _COL_AREA_REDUCTION, self._centered_table_item("", read_only=True))
         self._set_pass_schedule_row_kind(row, kind)
         self._set_pass_schedule_process_cells(row, {**src, "kind": kind, "r": 0.0})
-        self._sync_pass_schedule_incoming_row_outputs()
+        self._sync_pass_schedule_incoming_row_outputs()  # also blanks every column after Output ID
         h = self.table.verticalHeaderItem(row)
         if h is None:
             h = QTableWidgetItem("Incoming")
@@ -2214,10 +2606,13 @@ class TubingMaster(QMainWindow):
         idi = float(self.in_id_mm.value())
         self.table.setItem(row, _COL_OUTPUT_OD, self._centered_table_item(f"{odi:.4f}"))
         self.table.setItem(row, _COL_OUTPUT_ID, self._centered_table_item(f"{idi:.4f}"))
-        if self._is_sink_drawing_method():
-            self._set_mandrel_plug_placeholder(row)
-        else:
-            self._sync_mandrel_plug_cell_from_output_id_mm(row, idi)
+        self._blank_pass_schedule_incoming_row_cells(row)
+
+    def _blank_pass_schedule_incoming_row_cells(self, row: int) -> None:
+        """Incoming shows only Output OD / ID; every other column is blank."""
+        for col in range(_COL_AREA_REDUCTION, _PASS_SCHEDULE_COL_COUNT):
+            self.table.removeCellWidget(row, col)
+            self.table.setItem(row, col, self._centered_table_item("", read_only=True))
 
     def _pass_schedule_incoming_process_dict(self) -> Dict[str, Any]:
         """Serializable process metadata for the Incoming row (e.g. kind=reducer)."""
@@ -2226,7 +2621,7 @@ class TubingMaster(QMainWindow):
             return {"kind": "reducer", "equipment": "", "notes": ""}
         d = self._pass_schedule_row_to_dict(row)
         kind = normalize_process_kind(d.get("kind") or "reducer", area_reduction=0.0)
-        if kind == "drawing":
+        if is_drawing_process_kind(kind):
             kind = "reducer"
         d["kind"] = kind
         d["r"] = 0.0
@@ -2256,25 +2651,57 @@ class TubingMaster(QMainWindow):
                 pass
         return 0.06
 
-    def _set_pass_row_lubricant_combo(self, row: int, mu: float) -> None:
-        """Replace column 4 with a preset dropdown; μ must match engine PassInput.friction_mu."""
+    def _pass_row_lubricant_name(self, row: int) -> str:
+        w = self.table.cellWidget(row, _COL_LUBRICANT)
+        if isinstance(w, QComboBox):
+            n = str(w.currentData(_LUBRICANT_NAME_ROLE) or "")
+            return "" if n == _LUBRICANT_OTHER_DATA else n
+        return ""
+
+    @staticmethod
+    def _lubricant_combo_index(cb: QComboBox, name: str, mu: float) -> int:
+        """Stock item with this name and μ; without a name, the first item with that μ."""
+        key = str(name or "").strip().lower()
+        for i in range(cb.count()):
+            n = str(cb.itemData(i, _LUBRICANT_NAME_ROLE) or "")
+            d = cb.itemData(i)
+            if d is None or n == _LUBRICANT_OTHER_DATA:
+                continue
+            if abs(float(d) - float(mu)) < 1e-5 and (not key or n.lower() == key):
+                return i
+        return -1
+
+    def _set_pass_row_lubricant_combo(self, row: int, mu: float, name: str = "") -> None:
+        """Column 4: stock lubricants (name + μ) and Other… at the end; μ feeds engine PassInput.friction_mu."""
+        from tubing_master.plant_equipment import (
+            detail_fields,
+            details_tooltip,
+            load_lubricant_details,
+            load_lubricants,
+            lubricant_label,
+        )
+
         self._clear_lubricant_cell(row)
         cb = QComboBox()
         cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        for label, m in _LUBRICANT_PRESETS_MM:
-            cb.addItem(label, float(m))
+        lub_details = load_lubricant_details()
+        lub_fields = detail_fields(TABLE_LUBRICANTS)
+        for n, m in load_lubricants():
+            cb.addItem(lubricant_label(n, m), float(m))
+            cb.setItemData(cb.count() - 1, n, _LUBRICANT_NAME_ROLE)
+            tip = details_tooltip(lub_details.get(n.lower(), {}), lub_fields)
+            if tip:
+                cb.setItemData(cb.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
         mu_f = float(mu)
-        sel = -1
-        for i in range(cb.count()):
-            d = cb.itemData(i)
-            if d is None:
-                continue
-            if abs(float(d) - mu_f) < 1e-5:
-                sel = i
-                break
+        name = str(name or "").strip()
+        sel = self._lubricant_combo_index(cb, name, mu_f)
         if sel < 0:
-            cb.insertItem(0, f"Custom μ = {mu_f:.4f}", mu_f)
+            # Saved on the project but not (or no longer) in stock with this μ: keep it as is.
+            cb.insertItem(0, lubricant_label(name, mu_f), mu_f)
+            cb.setItemData(0, name, _LUBRICANT_NAME_ROLE)
             sel = 0
+        cb.addItem(_EQUIPMENT_OTHER_LABEL, None)
+        cb.setItemData(cb.count() - 1, _LUBRICANT_OTHER_DATA, _LUBRICANT_NAME_ROLE)
         cb.setEditable(True)
         line_edit = cb.lineEdit()
         if line_edit is not None:
@@ -2285,85 +2712,100 @@ class TubingMaster(QMainWindow):
             cb.setCurrentIndex(sel)
         finally:
             cb.blockSignals(False)
-        cb.activated.connect(lambda _i, r=row: self._on_lubricant_combo_activated(r))
+        cb.setProperty("committed_index", sel)
+        cb.setToolTip(
+            "Lubricants in stock (Equipments & Consumables tab); choose Other… to add one. "
+            "A change here carries to later lines until a line you changed yourself."
+        )
+        cb.activated.connect(
+            lambda _i, w=cb, r=row: self._on_lubricant_combo_activated(
+                self._row_for_schedule_cell_widget(w, _COL_LUBRICANT, r)
+            )
+        )
         self.table.setCellWidget(row, _COL_LUBRICANT, cb)
 
-    def _set_pass_row_lubricant_combo_programmatic(self, row: int, mu: float) -> None:
+    def _set_pass_row_lubricant_combo_programmatic(self, row: int, mu: float, name: str = "") -> None:
         """Update lubricant combo without treating it as a user edit (load / propagate / undo)."""
         self._lubricant_combo_programmatic = True
         try:
-            self._set_pass_row_lubricant_combo(row, mu)
+            self._set_pass_row_lubricant_combo(row, mu, name)
         finally:
             self._lubricant_combo_programmatic = False
 
     @staticmethod
     def _lubricant_display_label_for_mu(mu: float) -> str:
-        for label, m in _LUBRICANT_PRESETS_MM:
+        from tubing_master.plant_equipment import load_lubricants, lubricant_label
+
+        for name, m in load_lubricants():
             if abs(float(m) - float(mu)) < 1e-5:
-                return label
+                return lubricant_label(name, m)
         return f"μ={float(mu):.4f}"
 
-    def _propagate_lubricant_mu_to_draw_passes_from(
-        self, mu: float, draw_rows: list[int], *, start_index: int
-    ) -> None:
-        for j in range(start_index, len(draw_rows)):
-            self._set_pass_row_lubricant_combo_programmatic(draw_rows[j], mu)
+    def _refresh_schedule_lubricant_combos(self) -> None:
+        """Rebuild Lubricant dropdowns (e.g. after the stock list changed), keeping each row's choice."""
+        was_blocked = self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                if isinstance(self.table.cellWidget(row, _COL_LUBRICANT), QComboBox):
+                    self._set_pass_row_lubricant_combo_programmatic(
+                        row, self._pass_row_friction_mu(row), self._pass_row_lubricant_name(row)
+                    )
+        finally:
+            self.table.blockSignals(was_blocked)
+
+    def _prompt_new_lubricant(self) -> tuple[str, float] | None:
+        """Ask for a lubricant name and μ; an existing stock name is reused as is."""
+        from tubing_master.plant_equipment import LUBRICANT_MU_MAX, LUBRICANT_MU_MIN, load_lubricants
+
+        name, ok = QInputDialog.getText(
+            self,
+            "Other lubricant",
+            "New lubricant name:\n(it is added to the plant stock list on the Equipments & Consumables tab)",
+        )
+        name = (name or "").strip()
+        if not ok or not name:
+            return None
+        for n, m in load_lubricants():
+            if n.lower() == name.lower():
+                return n, float(m)
+        mu, ok = QInputDialog.getDouble(
+            self,
+            "Other lubricant",
+            f"Friction coefficient μ for “{name}”:",
+            0.06,
+            LUBRICANT_MU_MIN,
+            LUBRICANT_MU_MAX,
+            3,
+        )
+        return (name, float(mu)) if ok else None
 
     def _on_lubricant_combo_activated(self, row: int) -> None:
-        """First pass: mirror lubricant to later passes. Later passes: confirm if μ differs from previous draw."""
+        from tubing_master.plant_equipment import add_plant_lubricant
+
         if self._lubricant_combo_programmatic:
             return
-        draw_rows = self._draw_row_indices()
-        if row not in draw_rows:
-            self._refresh_schedule_visuals()
-            return
-        pos = draw_rows.index(row)
         cb = self.table.cellWidget(row, _COL_LUBRICANT)
         if not isinstance(cb, QComboBox):
-            self._refresh_schedule_visuals()
             return
-        d = cb.currentData()
-        if d is None:
-            self._refresh_schedule_visuals()
-            return
-        new_mu = float(d)
-
-        if pos == 0:
-            self._propagate_lubricant_mu_to_draw_passes_from(new_mu, draw_rows, start_index=1)
-            self._refresh_schedule_visuals()
-            return
-
-        prev_r = draw_rows[pos - 1]
-        prev_mu = self._pass_row_friction_mu(prev_r)
-        if abs(new_mu - prev_mu) < 1e-8:
-            self._refresh_schedule_visuals()
-            return
-
-        prev_lab = self._lubricant_display_label_for_mu(prev_mu)
-        new_lab = self._lubricant_display_label_for_mu(new_mu)
-        mb = QMessageBox(self)
-        mb.setIcon(QMessageBox.Icon.Question)
-        mb.setWindowTitle("Lubricant change")
-        mb.setText(
-            f"Pass {pos + 1} uses a different lubricant than the previous draw pass.\n\n"
-            f"Previous pass: {prev_lab} (μ={prev_mu:.4f})\n"
-            f"Your selection: {new_lab} (μ={new_mu:.4f})"
-        )
-        mb.setInformativeText(
-            "Yes — this change is intentional: keep it and apply this lubricant to all later passes too.\n"
-            "No — revert this row to match the previous pass."
-        )
-        yes_btn = mb.addButton("Yes, intentional", QMessageBox.ButtonRole.AcceptRole)
-        mb.addButton("No, match previous pass", QMessageBox.ButtonRole.RejectRole)
-        mb.exec()
-        clicked = mb.clickedButton()
-        if clicked is None or clicked != yes_btn:
-            self._set_pass_row_lubricant_combo_programmatic(row, prev_mu)
+        if cb.currentData(_LUBRICANT_NAME_ROLE) == _LUBRICANT_OTHER_DATA:
+            picked = self._prompt_new_lubricant()
+            if picked is None:
+                prev = cb.property("committed_index")
+                cb.blockSignals(True)
+                cb.setCurrentIndex(int(prev) if prev is not None else 0)
+                cb.blockSignals(False)
+                return
+            name, mu = picked
+            add_plant_lubricant(name, mu)
+            self._refresh_schedule_lubricant_combos()
+            self._set_pass_row_lubricant_combo_programmatic(row, mu, name)
+            if not self._equipment_dirty:
+                self._reload_equipment_catalog()
         else:
-            self._propagate_lubricant_mu_to_draw_passes_from(new_mu, draw_rows, start_index=pos + 1)
-        self._refresh_schedule_visuals()
+            cb.setProperty("committed_index", cb.currentIndex())
+        self._on_pass_cell_user_edit(row, _COL_LUBRICANT)
 
-    # --- Heat treatment (Temperature / Time / Gas): same propagation + confirmation pattern as lubricant ---
+    # --- Heat treatment (Temperature / Time / Gas) ---
 
     def _pass_row_ht_temperature_int(self, row: int) -> int:
         w = self.table.cellWidget(row, _COL_PS_TEMPERATURE)
@@ -2385,11 +2827,6 @@ class TubingMaster(QMainWindow):
             return "" if t == "—" else t
         return ""
 
-    @staticmethod
-    def _ht_gas_dialog_label(gas_raw: str) -> str:
-        g = (gas_raw or "").strip()
-        return "(none)" if not g else g
-
     def _set_ht_temperature_programmatic(self, row: int, temp_c: int) -> None:
         self._pass_schedule_ht_programmatic = True
         try:
@@ -2398,21 +2835,6 @@ class TubingMaster(QMainWindow):
                 w.blockSignals(True)
                 w.setValue(int(temp_c))
                 w.blockSignals(False)
-        finally:
-            self._pass_schedule_ht_programmatic = False
-
-    def _propagate_ht_temperature_to_draw_passes_from(
-        self, temp_c: int, draw_rows: list[int], *, start_index: int
-    ) -> None:
-        self._pass_schedule_ht_programmatic = True
-        try:
-            for j in range(start_index, len(draw_rows)):
-                rw = draw_rows[j]
-                w = self.table.cellWidget(rw, _COL_PS_TEMPERATURE)
-                if isinstance(w, QSpinBox):
-                    w.blockSignals(True)
-                    w.setValue(int(temp_c))
-                    w.blockSignals(False)
         finally:
             self._pass_schedule_ht_programmatic = False
 
@@ -2427,21 +2849,6 @@ class TubingMaster(QMainWindow):
         finally:
             self._pass_schedule_ht_programmatic = False
 
-    def _propagate_ht_time_to_draw_passes_from(
-        self, time_min: int, draw_rows: list[int], *, start_index: int
-    ) -> None:
-        self._pass_schedule_ht_programmatic = True
-        try:
-            for j in range(start_index, len(draw_rows)):
-                rw = draw_rows[j]
-                w = self.table.cellWidget(rw, _COL_PS_TIME)
-                if isinstance(w, QSpinBox):
-                    w.blockSignals(True)
-                    w.setValue(int(time_min))
-                    w.blockSignals(False)
-        finally:
-            self._pass_schedule_ht_programmatic = False
-
     def _set_ht_gas_programmatic(self, row: int, gas_raw: str) -> None:
         self._pass_schedule_ht_programmatic = True
         try:
@@ -2450,150 +2857,64 @@ class TubingMaster(QMainWindow):
                 cb.blockSignals(True)
                 self._set_protective_gas_combo_from_saved(cb, gas_raw)
                 cb.blockSignals(False)
-        finally:
-            self._pass_schedule_ht_programmatic = False
-
-    def _propagate_ht_gas_to_draw_passes_from(
-        self, gas_raw: str, draw_rows: list[int], *, start_index: int
-    ) -> None:
-        self._pass_schedule_ht_programmatic = True
-        try:
-            for j in range(start_index, len(draw_rows)):
-                rw = draw_rows[j]
-                cb = self.table.cellWidget(rw, _COL_PS_PROTECTIVE_GAS)
-                if isinstance(cb, QComboBox):
-                    cb.blockSignals(True)
-                    self._set_protective_gas_combo_from_saved(cb, gas_raw)
-                    cb.blockSignals(False)
+                cb.setProperty("committed_index", cb.currentIndex())
         finally:
             self._pass_schedule_ht_programmatic = False
 
     def _on_ht_temperature_value_changed(self, row: int) -> None:
-        """First draw pass: mirror temperature to later passes. Later passes: confirm if different from previous."""
         if self._pass_schedule_ht_programmatic:
             return
-        draw_rows = self._draw_row_indices()
-        if row not in draw_rows:
-            self._refresh_schedule_visuals()
-            return
-        pos = draw_rows.index(row)
-        new_t = self._pass_row_ht_temperature_int(row)
+        self._on_pass_cell_user_edit(row, _COL_PS_TEMPERATURE)
 
-        if pos == 0:
-            self._propagate_ht_temperature_to_draw_passes_from(new_t, draw_rows, start_index=1)
-            self._refresh_schedule_visuals()
-            return
-
-        prev_t = self._pass_row_ht_temperature_int(draw_rows[pos - 1])
-        if new_t == prev_t:
-            self._refresh_schedule_visuals()
-            return
-
-        mb = QMessageBox(self)
-        mb.setIcon(QMessageBox.Icon.Question)
-        mb.setWindowTitle("Temperature change")
-        mb.setText(
-            f"Pass {pos + 1} uses a different temperature than the previous pass.\n\n"
-            f"Previous pass: {prev_t} °C\n"
-            f"This pass: {new_t} °C"
-        )
-        mb.setInformativeText(
-            "Yes — this change is intentional: keep it and apply this temperature to all later passes too.\n"
-            "No — revert this row to match the previous pass."
-        )
-        yes_btn = mb.addButton("Yes, intentional", QMessageBox.ButtonRole.AcceptRole)
-        mb.addButton("No, match previous pass", QMessageBox.ButtonRole.RejectRole)
-        mb.exec()
-        clicked = mb.clickedButton()
-        if clicked is None or clicked != yes_btn:
-            self._set_ht_temperature_programmatic(row, prev_t)
-        else:
-            self._propagate_ht_temperature_to_draw_passes_from(new_t, draw_rows, start_index=pos + 1)
-        self._refresh_schedule_visuals()
+    def _commit_pass_schedule_ht_edits(self) -> None:
+        for row in range(self.table.rowCount()):
+            for col in (_COL_PS_TEMPERATURE, _COL_PS_TIME):
+                w = self.table.cellWidget(row, col)
+                if isinstance(w, QSpinBox):
+                    w.interpretText()
 
     def _on_ht_time_value_changed(self, row: int) -> None:
         if self._pass_schedule_ht_programmatic:
             return
-        draw_rows = self._draw_row_indices()
-        if row not in draw_rows:
-            self._refresh_schedule_visuals()
-            return
-        pos = draw_rows.index(row)
-        new_tm = self._pass_row_ht_time_int(row)
-
-        if pos == 0:
-            self._propagate_ht_time_to_draw_passes_from(new_tm, draw_rows, start_index=1)
-            self._refresh_schedule_visuals()
-            return
-
-        prev_tm = self._pass_row_ht_time_int(draw_rows[pos - 1])
-        if new_tm == prev_tm:
-            self._refresh_schedule_visuals()
-            return
-
-        mb = QMessageBox(self)
-        mb.setIcon(QMessageBox.Icon.Question)
-        mb.setWindowTitle("Hold time change")
-        mb.setText(
-            f"Pass {pos + 1} uses a different hold time than the previous pass.\n\n"
-            f"Previous pass: {prev_tm} min\n"
-            f"This pass: {new_tm} min"
-        )
-        mb.setInformativeText(
-            "Yes — this change is intentional: keep it and apply this time to all later passes too.\n"
-            "No — revert this row to match the previous pass."
-        )
-        yes_btn = mb.addButton("Yes, intentional", QMessageBox.ButtonRole.AcceptRole)
-        mb.addButton("No, match previous pass", QMessageBox.ButtonRole.RejectRole)
-        mb.exec()
-        clicked = mb.clickedButton()
-        if clicked is None or clicked != yes_btn:
-            self._set_ht_time_programmatic(row, prev_tm)
-        else:
-            self._propagate_ht_time_to_draw_passes_from(new_tm, draw_rows, start_index=pos + 1)
-        self._refresh_schedule_visuals()
+        self._on_pass_cell_user_edit(row, _COL_PS_TIME)
 
     def _on_ht_gas_combo_activated(self, row: int) -> None:
+        from tubing_master.plant_equipment import add_plant_protective_gas, load_protective_gases
+
         if self._pass_schedule_ht_programmatic:
             return
-        draw_rows = self._draw_row_indices()
-        if row not in draw_rows:
-            self._refresh_schedule_visuals()
+        cb = self.table.cellWidget(row, _COL_PS_PROTECTIVE_GAS)
+        if not isinstance(cb, QComboBox):
             return
-        pos = draw_rows.index(row)
-        new_g = self._pass_row_ht_gas_selection_text(row)
+        if cb.currentData() == _EQUIPMENT_OTHER_DATA:
+            name, ok = QInputDialog.getText(
+                self,
+                "Other protective gas",
+                "New protective gas:\n(it is added to the plant list on the Equipments & Consumables tab)",
+            )
+            name = (name or "").strip()
+            if not ok or not name or name == "—":
+                prev = cb.property("committed_index")
+                cb.blockSignals(True)
+                cb.setCurrentIndex(int(prev) if prev is not None else 0)
+                cb.blockSignals(False)
+                return
+            name = next((g for g in load_protective_gases() if g.lower() == name.lower()), name)
+            add_plant_protective_gas(name)
+            self._refresh_schedule_gas_combos()
+            self._set_ht_gas_programmatic(row, name)
+            cb = self.table.cellWidget(row, _COL_PS_PROTECTIVE_GAS)
+            if not self._equipment_dirty:
+                self._reload_equipment_catalog()
+        cb.setProperty("committed_index", cb.currentIndex())
+        self._on_pass_cell_user_edit(row, _COL_PS_PROTECTIVE_GAS)
 
-        if pos == 0:
-            self._propagate_ht_gas_to_draw_passes_from(new_g, draw_rows, start_index=1)
-            self._refresh_schedule_visuals()
-            return
-
-        prev_g = self._pass_row_ht_gas_selection_text(draw_rows[pos - 1])
-        if new_g == prev_g:
-            self._refresh_schedule_visuals()
-            return
-
-        mb = QMessageBox(self)
-        mb.setIcon(QMessageBox.Icon.Question)
-        mb.setWindowTitle("Protective gas change")
-        mb.setText(
-            f"Pass {pos + 1} uses a different protective gas than the previous pass.\n\n"
-            f"Previous pass: {self._ht_gas_dialog_label(prev_g)}\n"
-            f"This pass: {self._ht_gas_dialog_label(new_g)}"
-        )
-        mb.setInformativeText(
-            "Yes — this change is intentional: keep it and apply this atmosphere to all later passes too.\n"
-            "No — revert this row to match the previous pass."
-        )
-        yes_btn = mb.addButton("Yes, intentional", QMessageBox.ButtonRole.AcceptRole)
-        mb.addButton("No, match previous pass", QMessageBox.ButtonRole.RejectRole)
-        mb.exec()
-        clicked = mb.clickedButton()
-        if clicked is None or clicked != yes_btn:
-            self._set_ht_gas_programmatic(row, prev_g)
-        else:
-            self._propagate_ht_gas_to_draw_passes_from(new_g, draw_rows, start_index=pos + 1)
-        self._refresh_schedule_visuals()
+    def _refresh_schedule_gas_combos(self) -> None:
+        """Rebuild Protective Gas dropdowns (e.g. after the plant list changed), keeping each row's choice."""
+        for row in range(self.table.rowCount()):
+            cb = self.table.cellWidget(row, _COL_PS_PROTECTIVE_GAS)
+            if isinstance(cb, QComboBox):
+                self._fill_protective_gas_combo(cb, self._pass_row_ht_gas_selection_text(row), with_other=True)
 
     def _pass_schedule_row_to_dict(self, row: int) -> Dict[str, Any]:
         def cell(c: int) -> str:
@@ -2603,10 +2924,13 @@ class TubingMaster(QMainWindow):
         r = self._pass_row_area_reduction_fraction(row)
         a = self._pass_row_semi_die_angle_deg(row)
         mu = self._pass_row_friction_mu(row)
-        if r > 0.0:
-            kind = "drawing"
+        cur_kind = self._pass_schedule_row_kind(row)
+        if r > 0.0 and not self._is_pass_schedule_incoming_row(row):
+            kind = cur_kind if is_reducing_process_kind(cur_kind) else self._default_drawing_process_kind()
         else:
-            kind = normalize_process_kind(self._pass_schedule_row_kind(row), area_reduction=0.0)
+            kind = normalize_process_kind(cur_kind, area_reduction=0.0)
+            if is_drawing_process_kind(kind):
+                kind = "annealing"
 
         wt = self.table.cellWidget(row, _COL_PS_TEMPERATURE)
         if isinstance(wt, QSpinBox):
@@ -2629,56 +2953,30 @@ class TubingMaster(QMainWindow):
 
         out: Dict[str, Any] = {
             "kind": kind,
-            "r": r if kind == "drawing" else 0.0,
+            "r": r if is_reducing_process_kind(kind) and not self._is_pass_schedule_incoming_row(row) else 0.0,
             "alpha_deg": a,
             "mu": mu,
             "temperature": temp_s,
             "time": time_s,
             "protective_gas": gas_s,
-            "equipment": cell(_COL_PS_EQUIPMENT),
+            "lubricant": self._pass_row_lubricant_name(row),
+            "equipment": self._schedule_row_equipment_text(row),
             "notes": cell(_COL_PS_NOTES),
         }
+        die = self._pass_row_die(row)
+        if die and out["r"] > 0.0:
+            out["die"] = die
         return out
 
     def _on_pass_schedule_table_cell_changed(self, row: int, column: int) -> None:
         """Semi-die angle / equipment / notes / OD/ID etc.; area reduction uses its own spinbox signals."""
+        self._schedule_edits_locked = True
         if column in (_COL_OUTPUT_OD, _COL_OUTPUT_ID) and not self._is_pass_schedule_incoming_row(row):
             for c in (_COL_OUTPUT_OD, _COL_OUTPUT_ID):
                 it = self.table.item(row, c)
                 if it is not None:
                     it.setData(Qt.ItemDataRole.UserRole, "manual")
-        if column == _COL_PS_EQUIPMENT:
-            self._maybe_save_schedule_equipment_from_cell(row)
         self._refresh_schedule_visuals()
-
-    def _maybe_save_schedule_equipment_from_cell(self, row: int) -> None:
-        """When Equipment is typed in the table, offer to add it to the plant list."""
-        from tubing_master.plant_equipment import add_plant_equipment, equipment_known_for_kind
-        from tubing_master.ui.add_process_dialog import process_kind_display_label
-
-        it = self.table.item(row, _COL_PS_EQUIPMENT)
-        name = it.text().strip() if it is not None else ""
-        if not name:
-            return
-        kind = (
-            self._pass_schedule_row_kind(row)
-            if not self._is_pass_schedule_incoming_row(row)
-            else (self._pass_schedule_incoming_process_dict().get("kind") or "reducer")
-        )
-        kind = str(kind or "drawing")
-        if equipment_known_for_kind(kind, name):
-            return
-        reply = QMessageBox.question(
-            self,
-            "Save equipment to plant list?",
-            f'“{name}” is not in the plant equipment list for '
-            f"{process_kind_display_label(kind)}.\n\n"
-            "Save this name to the plant list for future schedules?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            add_plant_equipment(kind, name)
 
     def _pass_schedule_table_as_dicts(self) -> list[Dict[str, Any]]:
         return [
@@ -2688,43 +2986,79 @@ class TubingMaster(QMainWindow):
         ]
 
     def _rebuild_pass_table_for_draw_count(self, n_draw: int) -> None:
-        """Incoming row + one row per drawing pass; Temperature…Notes sit on each pass row."""
+        """Incoming row + drawing passes interleaved with separate Annealing rows between passes."""
         n_draw = max(1, min(OPT_SCHEDULE_MAX_PASSES, int(n_draw)))
-        total = _pass_table_total_rows_for_draw_count(n_draw)
+        self._schedule_edits_locked = False
+        mat = self.material_combo.currentText()
+        def_temp = str(suggested_interpass_ht_temperature_c(mat))
+        def_time = str(suggested_interpass_hold_time_min(mat))
+        draw_kind = self._default_drawing_process_kind()
+        self._last_project_drawing_kind = draw_kind
+        r_pref = self._preferred_area_reduction_fraction()
+
+        specs: list[Dict[str, Any]] = []
+        for i in range(n_draw):
+            specs.append({"kind": draw_kind, "r": r_pref, "alpha_deg": 12.0, "mu": 0.06})
+            if i < n_draw - 1:
+                specs.append(
+                    {
+                        "kind": "annealing",
+                        "r": 0.0,
+                        "temperature": def_temp,
+                        "time": def_time,
+                    }
+                )
+        total = 1 + len(specs)
         self.table.setRowCount(total)
-        labels = ["Incoming"] + [f"Pass {i + 1}" for i in range(n_draw)]
-        self.table.setVerticalHeaderLabels(labels)
+        self.table.setVerticalHeaderLabels(["Incoming"] + [f"Step {i + 1}" for i in range(len(specs))])
+        self._clear_pass_schedule_user_set_flags()
         self._setup_pass_schedule_incoming_row({"kind": "reducer"})
-        for r in range(1, total):
-            self._configure_pass_schedule_row(
-                r,
-                {"kind": "drawing", "r": 0.12, "alpha_deg": 12.0, "mu": 0.06},
-            )
-        self._ht_suggestion_anchor_material = self.material_combo.currentText()
+        for idx, spec in enumerate(specs):
+            self._configure_pass_schedule_row(1 + idx, spec)
+        self._restore_pass_table_vertical_labels_from_cells()
+        self._ht_suggestion_anchor_material = mat
         self._prioritize_inventory_dies_for_non_final_passes()
 
     def _apply_pass_inputs_list_to_table(self, draws: list[PassInput]) -> None:
-        """Replace table with incoming row + one row per draw pass (defaults on heat-treatment columns)."""
+        """Replace table with incoming row + draw passes interleaved with separate Annealing rows."""
         n_draw = len(draws)
         if n_draw < 1:
             return
-        total = _pass_table_total_rows_for_draw_count(n_draw)
-        self.table.setRowCount(total)
-        labels = ["Incoming"] + [f"Pass {i + 1}" for i in range(n_draw)]
-        self.table.setVerticalHeaderLabels(labels)
-        self._setup_pass_schedule_incoming_row({"kind": "reducer"})
+        self._schedule_edits_locked = False
+        mat = self.material_combo.currentText()
+        def_temp = str(suggested_interpass_ht_temperature_c(mat))
+        def_time = str(suggested_interpass_hold_time_min(mat))
+        draw_kind = self._default_drawing_process_kind()
+        self._last_project_drawing_kind = draw_kind
+
+        specs: list[Dict[str, Any]] = []
         for i, p in enumerate(draws):
-            r = 1 + i
-            self._configure_pass_schedule_row(
-                r,
+            specs.append(
                 {
-                    "kind": "drawing",
+                    "kind": draw_kind,
                     "r": p.area_reduction_fraction,
                     "alpha_deg": p.semi_die_angle_deg,
                     "mu": p.friction_mu,
-                },
+                }
             )
-        self._ht_suggestion_anchor_material = self.material_combo.currentText()
+            if i < n_draw - 1:
+                specs.append(
+                    {
+                        "kind": "annealing",
+                        "r": 0.0,
+                        "temperature": def_temp,
+                        "time": def_time,
+                    }
+                )
+        total = 1 + len(specs)
+        self.table.setRowCount(total)
+        self.table.setVerticalHeaderLabels(["Incoming"] + [f"Step {i + 1}" for i in range(len(specs))])
+        self._clear_pass_schedule_user_set_flags()
+        self._setup_pass_schedule_incoming_row({"kind": "reducer"})
+        for idx, spec in enumerate(specs):
+            self._configure_pass_schedule_row(1 + idx, spec)
+        self._restore_pass_table_vertical_labels_from_cells()
+        self._ht_suggestion_anchor_material = mat
 
     def _is_pass_schedule_incoming_row_on(self, table: QTableWidget, row: int) -> bool:
         return row == _PASS_SCHEDULE_INCOMING_ROW and table.rowCount() > row
@@ -2742,6 +3076,10 @@ class TubingMaster(QMainWindow):
         return 0.0
 
     def _table_pass_row_semi_die_angle_deg(self, table: QTableWidget, row: int) -> float:
+        h = table.verticalHeaderItem(row)
+        stored = h.data(_ALPHA_ROLE) if h is not None else None
+        if stored is not None:
+            return float(stored)
         w = table.cellWidget(row, _COL_SEMI_DIE_ANGLE)
         if isinstance(w, QDoubleSpinBox):
             return float(w.value())
@@ -2840,21 +3178,18 @@ class TubingMaster(QMainWindow):
         self, table: QTableWidget, row: int, r: float, *, on_user_change
     ) -> None:
         self._clear_area_reduction_cell_on(table, row)
-        sb = QDoubleSpinBox()
+        sb = _FractionPercentSpinBox()
         sb.setRange(0.0, 0.9999)
-        sb.setDecimals(4)
         sb.setSingleStep(0.001)
         sb.setKeyboardTracking(False)
         sb.setValue(float(max(0.0, min(0.9999, r))))
-        sb.setToolTip(
-            "Per-pass annulus area reduction fraction r (0–1). Adjust before applying to Pass schedule."
-        )
+        sb.setToolTip("Per-pass annulus area reduction (%). Adjust before applying to Pass schedule.")
         self._style_pass_schedule_double_spinbox(sb)
         sb.valueChanged.connect(lambda _v, rrow=row: on_user_change(rrow))
         table.setCellWidget(row, _COL_AREA_REDUCTION, sb)
 
     def _set_opt_preview_row_die_lube_readonly(self, table: QTableWidget, row: int, p: PassInput) -> None:
-        a_it = self._centered_table_item(f"{p.semi_die_angle_deg:.2f}", read_only=True)
+        a_it = self._centered_table_item("—", read_only=True)  # die size filled in with the outputs
         a_it.setData(Qt.ItemDataRole.UserRole, float(p.semi_die_angle_deg))
         table.setItem(row, _COL_SEMI_DIE_ANGLE, a_it)
         lub = self._lubricant_display_label_for_mu(p.friction_mu)
@@ -2903,9 +3238,7 @@ class TubingMaster(QMainWindow):
 
         cb = QComboBox()
         cb.setMinimumHeight(22)
-        for lab in _PROTECTIVE_GAS_OPTIONS:
-            cb.addItem(lab)
-        self._set_protective_gas_combo_from_saved(cb, gas_raw)
+        self._fill_protective_gas_combo(cb, gas_raw, with_other=False)
 
         if on_ht_changed is not None:
             sb_t.valueChanged.connect(lambda _v, r=row: on_ht_changed())
@@ -2952,6 +3285,9 @@ class TubingMaster(QMainWindow):
         def _set_out(row: int, od_txt: str, id_txt: str) -> None:
             table.setItem(row, _COL_OUTPUT_OD, self._centered_table_item(od_txt, read_only=True))
             table.setItem(row, _COL_OUTPUT_ID, self._centered_table_item(id_txt, read_only=True))
+            a_it = table.item(row, _COL_SEMI_DIE_ANGLE)
+            if a_it is not None:
+                a_it.setText(od_txt)
             it = id_txt.strip()
             if od_txt.strip() == "—" or it == "—":
                 table.setItem(row, _COL_MANDREL_PLUG, self._centered_table_item("—", read_only=True))
@@ -3125,11 +3461,12 @@ class TubingMaster(QMainWindow):
         self.table.blockSignals(True)
         try:
             self._apply_pass_inputs_list_to_table(passes)
-            for i in range(len(passes)):
-                r = 1 + i
-                if r < self.table.rowCount():
+            draw_rows = self._draw_row_indices()
+            for i in range(min(len(passes), len(draw_rows))):
+                prev_r = 1 + i
+                if prev_r < self.opt_preview_table.rowCount():
                     self._set_pass_schedule_process_cells(
-                        r, self._pass_schedule_row_to_dict_on(self.opt_preview_table, r)
+                        draw_rows[i], self._pass_schedule_row_to_dict_on(self.opt_preview_table, prev_r)
                     )
         finally:
             self.table.blockSignals(False)
@@ -3141,29 +3478,115 @@ class TubingMaster(QMainWindow):
             "Optimized schedule applied. Open Process BOM or Quotation to see updated values.",
         )
 
+    def _pass_schedule_row_user_set(self, row: int) -> bool:
+        h = self.table.verticalHeaderItem(row)
+        return bool(h is not None and h.data(_ROW_USER_SET_ROLE))
+
+    def _clear_pass_schedule_user_set_flags(self) -> None:
+        for row in range(self.table.rowCount()):
+            h = self.table.verticalHeaderItem(row)
+            if h is not None:
+                h.setData(_ROW_USER_SET_ROLE, None)
+                h.setData(_CELL_USER_SET_ROLE, None)
+
+    def _mark_pass_schedule_row_user_set(self, row: int) -> None:
+        h = self.table.verticalHeaderItem(row)
+        if h is None:
+            h = QTableWidgetItem("")
+            self.table.setVerticalHeaderItem(row, h)
+        h.setData(_ROW_USER_SET_ROLE, True)
+
+    def _propagate_process_kind_after_row(self, start_row: int) -> None:
+        """Carry the edited row's process type to later rows of the same lane, up to a row the user set.
+
+        Pass rows (drawing methods / Reducer) feed later pass rows; between-pass rows
+        (Annealing / Straightening / Sandblasting) feed later between-pass rows.
+        """
+        if self._is_pass_schedule_incoming_row(start_row):
+            return
+        kind = self._pass_schedule_row_kind(start_row)
+        if self._pass_schedule_row_is_draw_pass(start_row) and is_reducing_process_kind(kind):
+            self._propagate_drawing_kind_after_row(start_row, kind)
+        elif is_geometry_holding_process_kind(kind):
+            self._propagate_holding_kind_after_row(start_row, kind)
+
+    def _propagate_drawing_kind_after_row(self, start_row: int, drawing_kind: str) -> None:
+        """Carry a drawing method or Reducer to later pass rows; between-pass rows stay as they are."""
+        from tubing_master.plant_equipment import equipment_known_for_kind
+
+        if not is_reducing_process_kind(drawing_kind):
+            return
+        src_eq = self._schedule_row_equipment_text(start_row)
+        for r2 in range(start_row + 1, self.table.rowCount()):
+            if not self._pass_schedule_row_is_draw_pass(r2):
+                continue
+            if self._pass_schedule_row_user_set(r2):
+                break
+            self._set_pass_schedule_row_kind(r2, drawing_kind)
+            eq = self._schedule_row_equipment_text(r2)
+            if eq and not equipment_known_for_kind(drawing_kind, eq):
+                eq = src_eq
+            self._set_schedule_row_equipment(r2, eq, kind=drawing_kind)
+
+    def _propagate_holding_kind_after_row(self, start_row: int, kind: str) -> None:
+        """Carry Annealing / Straightening / Sandblasting (and its settings) to later between-pass rows."""
+        from tubing_master.plant_equipment import equipment_known_for_kind
+
+        src = self._pass_schedule_row_to_dict(start_row)
+        src["kind"] = kind
+        src["r"] = 0.0
+        # Like any column propagation, a setting stops carrying forward at the first line the user set it.
+        keys = {
+            _COL_PS_TEMPERATURE: "temperature",
+            _COL_PS_TIME: "time",
+            _COL_PS_PROTECTIVE_GAS: "protective_gas",
+            _COL_PS_EQUIPMENT: "equipment",
+        }
+        stopped: set[int] = set()
+        for r2 in range(start_row + 1, self.table.rowCount()):
+            if self._is_pass_schedule_incoming_row(r2) or self._pass_schedule_row_is_draw_pass(r2):
+                continue
+            if not is_geometry_holding_process_kind(self._pass_schedule_row_kind(r2)):
+                continue
+            if self._pass_schedule_row_user_set(r2):
+                break
+            cur = self._pass_schedule_row_to_dict(r2)
+            spec = {**src, "notes": cur.get("notes", "")}
+            for col, key in keys.items():
+                if col in stopped or self._pass_cell_user_set(r2, col):
+                    stopped.add(col)
+                    spec[key] = cur.get(key, "")
+            eq = str(spec.get("equipment") or "")
+            if eq and not equipment_known_for_kind(kind, eq):
+                spec["equipment"] = src.get("equipment", "")
+                self._set_pass_cell_user_set(r2, _COL_PS_EQUIPMENT, False)
+            self._configure_pass_schedule_row(r2, spec)
+
     def _restore_pass_table_vertical_labels_from_cells(self) -> None:
-        """Row 0 stays Incoming; drawing rows Pass n; auxiliary rows use process-type labels."""
+        """Row 0 stays Incoming; rows >= 1 use ``<Process Type Prefix> <Step #>``."""
         labels: list[str] = []
         kinds: list[str | None] = []
-        pass_n = 0
+        method = self.drawing_method_combo.currentText() if getattr(self, "drawing_method_combo", None) else ""
         for row in range(self.table.rowCount()):
             if self._is_pass_schedule_incoming_row(row):
                 kind = self._pass_schedule_row_kind(row) or "reducer"
-                if kind == "drawing":
+                if is_drawing_process_kind(kind):
                     kind = "reducer"
                 labels.append("Incoming")
                 kinds.append(kind)
                 continue
             kind = self._pass_schedule_row_kind(row)
-            if kind == "drawing" and self._pass_row_area_reduction_fraction(row) > 0:
-                pass_n += 1
-                labels.append(f"Pass {pass_n}")
-                kinds.append("drawing")
+            if is_drawing_process_kind(kind) and self._pass_row_area_reduction_fraction(row) > 0:
+                eff = kind if kind != "drawing" else self._default_drawing_process_kind()
+                prefix = process_kind_step_prefix(eff, fallback_method=method)
+                labels.append(f"{prefix} {row}")
+                kinds.append(eff)
             elif is_auxiliary_process_kind(kind):
-                labels.append(process_kind_display_label(kind))
+                prefix = process_kind_step_prefix(kind, fallback_method=method)
+                labels.append(f"{prefix} {row}")
                 kinds.append(kind)
             else:
-                labels.append("—")
+                labels.append(f"Process {row}")
                 kinds.append(kind or None)
         if not labels:
             return
@@ -3178,24 +3601,46 @@ class TubingMaster(QMainWindow):
             h.setData(Qt.ItemDataRole.UserRole, kind)
             if row == _PASS_SCHEDULE_INCOMING_ROW:
                 h.setText("Incoming")
+        self._sync_drawing_method_combo_from_schedule()
 
-    def _on_pass_schedule_context_menu(self, pos) -> None:
-        index = self.table.indexAt(pos)
-        row = index.row() if index.isValid() else self.table.rowCount() - 1
+    def _on_pass_schedule_header_context_menu(self, pos) -> None:
+        """Right-click on the left (row name) column opens the same process menu as the cells."""
+        header = self.table.verticalHeader()
+        row = header.logicalIndexAt(pos)
+        self._on_pass_schedule_context_menu(
+            pos,
+            row=row if row >= 0 else self.table.rowCount() - 1,
+            global_pos=header.mapToGlobal(pos),
+        )
+
+    def _on_pass_schedule_context_menu(self, pos, row: int | None = None, global_pos=None) -> None:
+        if row is None:
+            index = self.table.indexAt(pos)
+            row = index.row() if index.isValid() else self.table.rowCount() - 1
+        if global_pos is None:
+            global_pos = self.table.viewport().mapToGlobal(pos)
+        row_kind = (
+            self._pass_schedule_row_kind(row)
+            if 0 <= row < self.table.rowCount() and not self._is_pass_schedule_incoming_row(row)
+            else ""
+        )
         menu = QMenu(self)
         act_edit = menu.addAction("Edit process…")
         act_below = menu.addAction("Insert process below…")
         act_above = menu.addAction("Insert process above…")
-        act_remove = menu.addAction("Remove process")
+        remove_label = "Remove annealing" if row_kind == "annealing" else "Remove process"
+        act_remove = menu.addAction(remove_label)
         if row < 0:
             act_edit.setEnabled(False)
             act_above.setEnabled(False)
             act_below.setEnabled(False)
             act_remove.setEnabled(False)
         elif self._is_pass_schedule_incoming_row(row):
+            # Incoming only carries OD / ID (edited on Tubing Project or in the cells).
+            act_edit.setEnabled(False)
             act_above.setEnabled(False)
             act_remove.setEnabled(False)
-        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        chosen = menu.exec(global_pos)
         if chosen is None:
             return
         if chosen is act_edit:
@@ -3213,6 +3658,7 @@ class TubingMaster(QMainWindow):
         if row < 0 or row >= self.table.rowCount():
             return
         mat = self.material_combo.currentText()
+        method = self.drawing_method_combo.currentText()
         current = (
             self._pass_schedule_incoming_process_dict()
             if self._is_pass_schedule_incoming_row(row)
@@ -3221,7 +3667,7 @@ class TubingMaster(QMainWindow):
         allowed = None
         default_kind = current.get("kind") or "annealing"
         if self._is_pass_schedule_incoming_row(row):
-            allowed = ("reducer", "annealing", "straightening", "sandblasting")
+            allowed = ("reducer", "annealing", "straightening", "sandblasting", "cutting", "cleaning")
             default_kind = current.get("kind") or "reducer"
         spec, ok = run_add_process_dialog(
             self,
@@ -3231,15 +3677,28 @@ class TubingMaster(QMainWindow):
             title="Edit process",
             initial=current,
             allowed_kinds=allowed,
+            default_drawing_method=method,
+            default_area_reduction=self._preferred_area_reduction_fraction(),
+            incoming=self._is_pass_schedule_incoming_row(row),
         )
         if not ok or not spec:
             return
+        self._apply_edited_process_at(row, spec)
+
+    def _apply_edited_process_at(self, row: int, spec: Dict[str, Any]) -> None:
+        """Apply ``spec`` to ``row``, propagate drawing pass type afterward, and refresh labels/BOM/Quotation."""
+        if row < 0 or row >= self.table.rowCount():
+            return
+        self._schedule_edits_locked = True
         self.table.blockSignals(True)
         try:
             if self._is_pass_schedule_incoming_row(row):
                 self._setup_pass_schedule_incoming_row(spec)
             else:
                 self._configure_pass_schedule_row(row, spec)
+                self._mark_pass_schedule_row_user_set(row)
+                self._propagate_process_kind_after_row(row)
+                self._commit_dialog_pass_cells(row)
             self._restore_pass_table_vertical_labels_from_cells()
         finally:
             self.table.blockSignals(False)
@@ -3248,12 +3707,15 @@ class TubingMaster(QMainWindow):
 
     def _prompt_insert_process_at(self, insert_at: int) -> None:
         mat = self.material_combo.currentText()
+        method = self.drawing_method_combo.currentText()
         spec, ok = run_add_process_dialog(
             self,
             default_kind="annealing",
             default_temp_c=suggested_interpass_ht_temperature_c(mat),
             default_time_min=suggested_interpass_hold_time_min(mat),
             title="Add process",
+            default_drawing_method=method,
+            default_area_reduction=self._preferred_area_reduction_fraction(),
         )
         if not ok or not spec:
             return
@@ -3261,10 +3723,14 @@ class TubingMaster(QMainWindow):
 
     def _insert_pass_schedule_process_at(self, insert_at: int, spec: Dict[str, Any]) -> None:
         insert_at = max(1, min(int(insert_at), self.table.rowCount()))
+        self._schedule_edits_locked = True
         self.table.blockSignals(True)
         try:
             self.table.insertRow(insert_at)
             self._configure_pass_schedule_row(insert_at, spec)
+            self._mark_pass_schedule_row_user_set(insert_at)
+            self._propagate_process_kind_after_row(insert_at)
+            self._commit_dialog_pass_cells(insert_at)
             self._restore_pass_table_vertical_labels_from_cells()
         finally:
             self.table.blockSignals(False)
@@ -3282,6 +3748,7 @@ class TubingMaster(QMainWindow):
                 "Keep at least one drawing pass in the schedule.",
             )
             return
+        self._schedule_edits_locked = True
         self.table.blockSignals(True)
         try:
             self._clear_pass_schedule_ht_widgets(row)
@@ -3915,6 +4382,13 @@ class TubingMaster(QMainWindow):
                 normalize_material_label(str(proj.get("material", "")))
             )
             self._set_combo_to_text(self.drawing_method_combo, str(proj.get("drawing_method", "")))
+            try:
+                pref_pct = float(proj.get("preferred_area_reduction_pct", 10.0) or 10.0)
+            except (TypeError, ValueError):
+                pref_pct = 10.0
+            self.preferred_area_reduction_spin.blockSignals(True)
+            self.preferred_area_reduction_spin.setValue(pref_pct)
+            self.preferred_area_reduction_spin.blockSignals(False)
             if sch:
                 self._set_backend_from_schedule_dict(sch)
 
@@ -3924,6 +4398,7 @@ class TubingMaster(QMainWindow):
                 self.table.setVerticalHeaderLabels(
                     ["Incoming"] + [f"Step {i + 1}" for i in range(len(passes))]
                 )
+                self._clear_pass_schedule_user_set_flags()
                 incoming_src = sch.get("incoming_process")
                 if not isinstance(incoming_src, dict):
                     incoming_src = {"kind": "reducer"}
@@ -3934,6 +4409,7 @@ class TubingMaster(QMainWindow):
                     r_idx = 1 + row
                     self._configure_pass_schedule_row(r_idx, p)
                 self._restore_pass_table_vertical_labels_from_cells()
+                self._schedule_edits_locked = True
             else:
                 if not self._resize_pass_table_from_geometry_suggestion(silent=True):
                     self.table.blockSignals(True)
@@ -4203,8 +4679,6 @@ class TubingMaster(QMainWindow):
         old_tm = suggested_interpass_hold_time_min(old_mat)
         new_tm = suggested_interpass_hold_time_min(new_mat)
         for row in range(self.table.rowCount()):
-            if not self._pass_schedule_row_is_draw_pass(row):
-                continue
             wt = self.table.cellWidget(row, _COL_PS_TEMPERATURE)
             if isinstance(wt, QSpinBox) and wt.value() == old_t:
                 wt.blockSignals(True)
@@ -4249,11 +4723,30 @@ class TubingMaster(QMainWindow):
         finally:
             self._in_material_btn_width_sync = False
 
+    def _retarget_pass_schedule_drawing_kind_from_method_change(self) -> None:
+        new_dk = self._default_drawing_process_kind()
+        old_dk = getattr(self, "_last_project_drawing_kind", "") or new_dk
+        self._last_project_drawing_kind = new_dk
+        if old_dk == new_dk or self.table.rowCount() <= 1:
+            return
+        self.table.blockSignals(True)
+        try:
+            for row in range(1, self.table.rowCount()):
+                if not self._pass_schedule_row_is_draw_pass(row):
+                    continue
+                cur = self._pass_schedule_row_kind(row)
+                if cur in ("drawing", old_dk):
+                    self._set_pass_schedule_row_kind(row, new_dk)
+            self._restore_pass_table_vertical_labels_from_cells()
+        finally:
+            self.table.blockSignals(False)
+
     def _on_material_or_drawing_changed(self) -> None:
         self._commit_tubing_project_diameter_edits()
         self._update_material_combo_tooltip()
         self._sync_quote_density_from_material()
         self._retarget_pass_schedule_ht_suggestions_from_material_change()
+        self._retarget_pass_schedule_drawing_kind_from_method_change()
         self._reconcile_target_bore_for_id_driven_fit()
         self._update_geometry_hints()
         self._update_optuna_derived_label()
@@ -4501,7 +4994,14 @@ class TubingMaster(QMainWindow):
             min_margin_uts=min_sf,
             max_passes_cap=OPT_SCHEDULE_MAX_PASSES,
         )
-        return (r_tot, phi, n_pass, hit_cap)
+        r_pref = self._preferred_area_reduction_fraction()
+        if 0.0 < phi < 1.0 and 0.0 < r_pref < 1.0:
+            n_pref = int(math.ceil(math.log(phi) / math.log(1.0 - r_pref) - 1e-9))
+            if n_pref > n_pass:
+                n_pass = n_pref
+        if n_pass >= OPT_SCHEDULE_MAX_PASSES:
+            n_pass, hit_cap = OPT_SCHEDULE_MAX_PASSES, True
+        return (r_tot, phi, max(1, n_pass), hit_cap)
 
     def _draw_pass_row_count(self) -> int:
         """Count of drawing pass rows (positive area reduction); excludes Incoming; skips legacy ``HT …`` rows."""
@@ -4523,6 +5023,7 @@ class TubingMaster(QMainWindow):
             return False
         _r_tot, _phi, n_draw, hit_cap = b
         n_draw = max(1, int(n_draw))
+        self._last_committed_diameters = self._current_tubing_diameters()
         self.table.blockSignals(True)
         try:
             self._rebuild_pass_table_for_draw_count(n_draw)
@@ -4746,8 +5247,7 @@ class TubingMaster(QMainWindow):
             )
             return
         n_cur = self._draw_pass_row_count()
-        need_total = _pass_table_total_rows_for_draw_count(n_pref)
-        resized_for_fit = n_cur != n_pref or self.table.rowCount() != need_total
+        resized_for_fit = n_cur != n_pref
         if resized_for_fit:
             self._resize_pass_table_to_draw_count(n_pref)
 
@@ -4895,7 +5395,7 @@ class TubingMaster(QMainWindow):
                 ll = (hh.text() if hh else "").strip().lower()
                 if ll.startswith("inter"):
                     return ""
-                return f"{self._pass_row_friction_mu(r):.6f}"
+                return f"{self._pass_row_friction_mu(r):.6f}|{self._pass_row_lubricant_name(r)}"
             it = self.table.item(r, col)
             return it.text() if it else ""
 
@@ -4929,11 +5429,12 @@ class TubingMaster(QMainWindow):
                 except ValueError:
                     a_undo = 12.0
                 self._set_pass_row_semi_die_angle_spin_programmatic(row, a_undo)
+                mu_txt, _sep, lub_undo = (t2 or "").partition("|")
                 try:
-                    mu_undo = float(t2) if (t2 or "").strip() else 0.06
+                    mu_undo = float(mu_txt) if mu_txt.strip() else 0.06
                 except ValueError:
                     mu_undo = 0.06
-                self._set_pass_row_lubricant_combo_programmatic(row, mu_undo)
+                self._set_pass_row_lubricant_combo_programmatic(row, mu_undo, lub_undo)
         finally:
             self.table.blockSignals(False)
         self._fit_undo_snapshot = None
@@ -5000,7 +5501,11 @@ class TubingMaster(QMainWindow):
         self._warn_od_must_exceed_id_if_needed()
         self._update_optuna_derived_label()
         self._update_project_history_panel()
-        if self._simulation_backend_kind() == "manual":
+        dims = self._current_tubing_diameters()
+        changed = dims != self._last_committed_diameters
+        self._last_committed_diameters = dims
+        # Focus leaving an unchanged box, or a user-edited schedule, must not regenerate rows.
+        if not changed or self._schedule_edits_locked or self._simulation_backend_kind() == "manual":
             self._refresh_schedule_visuals()
             return
         b = self._pass_schedule_draw_pass_count()
@@ -5008,11 +5513,58 @@ class TubingMaster(QMainWindow):
             self._refresh_schedule_visuals()
             return
         n_draw = max(1, int(b[2]))
-        total_need = _pass_table_total_rows_for_draw_count(n_draw)
-        if self.table.rowCount() != total_need:
+        if self._draw_pass_row_count() != n_draw:
             self._resize_pass_table_from_geometry_suggestion(silent=True)
         else:
             self._refresh_schedule_visuals()
+
+    def _current_tubing_diameters(self) -> tuple[float, float, float, float]:
+        return (
+            round(float(self.in_od_mm.value()), 6),
+            round(float(self.in_id_mm.value()), 6),
+            round(float(self.out_od_mm.value()), 6),
+            round(float(self.out_id_mm.value()), 6),
+        )
+
+    def _on_preferred_area_reduction_changed(self, *_args: Any) -> None:
+        """Apply the preferred per-pass area reduction: regenerate, or update pass rows of an edited schedule."""
+        r_pref = self._preferred_area_reduction_fraction()
+        if self._schedule_edits_locked or self._simulation_backend_kind() == "manual":
+            self.table.blockSignals(True)
+            self._area_reduction_programmatic = True
+            try:
+                for row in self._draw_row_indices():
+                    if not self._pass_schedule_row_is_draw_pass(row):
+                        continue
+                    w = self.table.cellWidget(row, _COL_AREA_REDUCTION)
+                    if isinstance(w, QDoubleSpinBox):
+                        w.blockSignals(True)
+                        w.setValue(r_pref)
+                        w.blockSignals(False)
+            finally:
+                self._area_reduction_programmatic = False
+                self.table.blockSignals(False)
+            self._refresh_schedule_visuals()
+        else:
+            self._resize_pass_table_from_geometry_suggestion(silent=True)
+        self._update_project_history_panel()
+
+    def _save_pass_schedule_edits(self) -> None:
+        """Commit typed values and keep the edited schedule from being regenerated automatically."""
+        self._schedule_edits_locked = True
+        self.table.blockSignals(True)
+        try:
+            self._restore_pass_table_vertical_labels_from_cells()
+        finally:
+            self.table.blockSignals(False)
+        self._refresh_schedule_visuals()
+        self._update_project_history_panel()
+        QMessageBox.information(
+            self,
+            "Save Editing",
+            "Pass Schedule edits saved. Process names, types, and values are kept when you switch to "
+            "Tubing Project or change tabs. Use Manual Reschedule or Fit to regenerate the schedule.",
+        )
 
     @staticmethod
     def _clone_pass_inputs(passes: list[PassInput]) -> list[PassInput]:
@@ -5082,14 +5634,13 @@ class TubingMaster(QMainWindow):
         try:
             self._commit_tubing_project_diameter_edits()
             self._commit_pass_schedule_area_reduction_edits()
-            self._commit_pass_schedule_semi_die_angle_edits()
             self._commit_pass_schedule_mandrel_plug_edits()
+            self._commit_pass_schedule_ht_edits()
             # Sync Output OD/ID columns first so the pass table updates even if later drawing fails.
             self._sync_pass_table_outputs()
             self._update_tubing_project_cross_section_strip()
             self._update_pass_schedule_cross_section_strip()
             self._refresh_die_bom(silent=True)
-            self._refresh_die_availability_row_styles()
             self._refresh_quotation_from_pass_schedule(interactive=False)
         finally:
             self._in_refresh_schedule_visuals = False
@@ -5107,79 +5658,31 @@ class TubingMaster(QMainWindow):
                 rows.append(row)
         return rows
 
-    def _clear_pass_schedule_die_alert_for_row(self, row: int) -> None:
-        base = self.table.palette().color(QPalette.ColorRole.Base)
-        brush = QBrush(base)
-        col = _PASS_SCHEDULE_DIE_MATCH_COL
-        it = self.table.item(row, col)
-        if it is not None:
-            it.setBackground(brush)
-        w = self.table.cellWidget(row, col)
-        if w is not None:
-            w.setStyleSheet("")
-            w.setToolTip("")
-        vh = self.table.verticalHeaderItem(row)
-        if vh is not None:
-            vh.setToolTip("")
-
-    def _apply_pass_schedule_die_alert_for_row(self, row: int, bg_hex: str, tooltip: str) -> None:
-        color = QColor(bg_hex)
-        brush = QBrush(color)
-        col = _PASS_SCHEDULE_DIE_MATCH_COL
-        it = self.table.item(row, col)
-        if it is not None:
-            it.setBackground(brush)
-        w = self.table.cellWidget(row, col)
-        if w is not None:
-            w.setStyleSheet(f"background-color: {bg_hex};")
-            w.setToolTip(tooltip)
-
-    def _refresh_die_availability_row_styles(self) -> None:
-        """Color only Semi-Die Angle by die inventory match (that column’s cell + tooltip)."""
-        for row in range(self.table.rowCount()):
-            self._clear_pass_schedule_die_alert_for_row(row)
-
-        draw_rows = self._pass_schedule_row_draw_indices()
-        if not draw_rows:
-            self.table.viewport().update()
-            return
-
-        proj = self._project_dict()
-        inv = self._die_inventory_as_dicts()
-        tol = float(self.die_inv_angle_tol.value())
-        details = draw_pass_match_details(
-            proj,
-            inv,
-            n_draw_passes=len(draw_rows),
-            angle_tolerance_deg=tol,
-        )
-        color_map = {
-            "available": _DIE_ALERT_AVAILABLE_BG,
-            "unavailable": _DIE_ALERT_UNAVAILABLE_BG,
-            "none": _DIE_ALERT_NONE_BG,
-            "empty_inventory": _DIE_ALERT_EMPTY_INV_BG,
-            "no_geometry": _DIE_ALERT_NO_GEOM_BG,
-        }
-        for row, (st, tip) in zip(draw_rows, details):
-            hx = color_map.get(st, _DIE_ALERT_NO_GEOM_BG)
-            self._apply_pass_schedule_die_alert_for_row(row, hx, tip)
-        self.table.viewport().update()
-
     def _style_die_inventory_spin(self, sb: QDoubleSpinBox | QSpinBox) -> None:
         sb.setMinimumHeight(22)
+        # Commit on Enter / leaving the box / arrows, not on every keystroke of a number being typed.
+        sb.setKeyboardTracking(False)
         le = sb.lineEdit()
         if le is not None:
             le.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-    def _on_die_inventory_tolerance_changed(self, *_args: Any) -> None:
-        self._refresh_die_availability_row_styles()
-
     def _on_die_inventory_table_item_changed(self, *_args: Any) -> None:
-        self._refresh_die_availability_row_styles()
+        self._schedule_die_size_dropdown_refresh()
 
     def _on_die_inventory_field_changed(self, *_args: Any) -> None:
-        self._refresh_die_availability_row_styles()
         self._refresh_die_inventory_schematic()
+        self._schedule_die_size_dropdown_refresh()
+
+    def _schedule_die_size_dropdown_refresh(self) -> None:
+        """Rebuild the Pass Schedule Die Size dropdowns shortly after the die list changes."""
+        timer = getattr(self, "_die_dropdown_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(self._refresh_schedule_visuals)
+            self._die_dropdown_timer = timer
+        timer.start()
 
     def _die_inventory_as_dicts(self) -> list[Dict[str, Any]]:
         """Serialize die inventory table to JSON-friendly dicts."""
@@ -5199,20 +5702,20 @@ class TubingMaster(QMainWindow):
                     name_it.setData(Qt.ItemDataRole.UserRole, did)
 
             sb_a = t.cellWidget(r, _DIE_INV_COL_ALPHA)
-            sb_lo = t.cellWidget(r, _DIE_INV_COL_OD_MIN)
-            sb_hi = t.cellWidget(r, _DIE_INV_COL_OD_MAX)
+            sb_lo = t.cellWidget(r, _DIE_INV_COL_ID_MIN)
+            sb_hi = t.cellWidget(r, _DIE_INV_COL_ID_MAX)
             try:
                 alpha_deg = float(sb_a.value()) if isinstance(sb_a, QDoubleSpinBox) else 0.0
             except Exception:
                 alpha_deg = 0.0
             try:
-                od_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
+                id_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
             except Exception:
-                od_min_mm = 0.0
+                id_min_mm = 0.0
             try:
-                od_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
+                id_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
             except Exception:
-                od_max_mm = 0.0
+                id_max_mm = 0.0
 
             sb_bl = t.cellWidget(r, _DIE_INV_COL_BEAR)
             try:
@@ -5220,10 +5723,18 @@ class TubingMaster(QMainWindow):
             except Exception:
                 bearing_mm = DEFAULT_BEARING_LENGTH_MM
 
-            mat_it = t.item(r, _DIE_INV_COL_MATERIAL)
+            sb_od = t.cellWidget(r, _DIE_INV_COL_DIE_OD)
+            try:
+                die_od_mm = float(sb_od.value()) if isinstance(sb_od, QDoubleSpinBox) else 0.0
+            except Exception:
+                die_od_mm = 0.0
+
+            mat_w = t.cellWidget(r, _DIE_INV_COL_MATERIAL)
             sup_it = t.item(r, _DIE_INV_COL_SUPPLIER)
-            material = (mat_it.text() if mat_it else "").strip()
+            part_it = t.item(r, _DIE_INV_COL_PART_NO)
+            material = (mat_w.currentText() if isinstance(mat_w, QComboBox) else "").strip()
             supplier = (sup_it.text() if sup_it else "").strip()
+            part_no = (part_it.text() if part_it else "").strip()
 
             stock_w = t.cellWidget(r, _DIE_INV_COL_STOCK)
             in_stock = True
@@ -5241,19 +5752,31 @@ class TubingMaster(QMainWindow):
             notes_it = t.item(r, _DIE_INV_COL_NOTES)
             notes = (notes_it.text() if notes_it else "").strip()
 
+            custom = dict((name_it.data(_DIE_CUSTOM_ROLE) if name_it is not None else None) or {})
+            for i, key in enumerate(self._die_custom_keys):
+                it = t.item(r, _DIE_INV_COL_COUNT + i)
+                val = (it.text() if it is not None else "").strip()
+                if val:
+                    custom[key] = val
+                else:
+                    custom.pop(key, None)
+
             out.append(
                 {
                     "id": did,
                     "name": name,
                     "alpha_deg": alpha_deg,
-                    "od_min_mm": od_min_mm,
-                    "od_max_mm": od_max_mm,
+                    "id_min_mm": id_min_mm,
+                    "id_max_mm": id_max_mm,
+                    "die_od_mm": die_od_mm,
                     "bearing_length_mm": bearing_mm,
                     "material": material,
                     "supplier": supplier,
+                    "part_no": part_no,
                     "in_stock": in_stock,
                     "quantity": quantity,
                     "notes": notes,
+                    "custom": custom,
                 }
             )
         return normalize_die_records(out)
@@ -5264,14 +5787,17 @@ class TubingMaster(QMainWindow):
         die_id: str | None = None,
         name: str = "Die",
         alpha_deg: float = 12.0,
-        od_min_mm: float = 0.0,
-        od_max_mm: float = 50.0,
+        id_min_mm: float = 10.0,
+        id_max_mm: float = 10.0,
+        die_od_mm: float = 0.0,
         bearing_length_mm: float = DEFAULT_BEARING_LENGTH_MM,
         material: str = "",
         supplier: str = "",
+        part_no: str = "",
         in_stock: bool = True,
         quantity: int = 0,
         notes: str = "",
+        custom: Dict[str, str] | None = None,
     ) -> None:
         t = self.die_inv_table
         r = t.rowCount()
@@ -5282,7 +5808,7 @@ class TubingMaster(QMainWindow):
         name_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         t.setItem(r, _DIE_INV_COL_NAME, name_it)
 
-        sb_a = QDoubleSpinBox()
+        sb_a = _DiameterSpinBox()
         sb_a.setRange(0.01, 89.999)
         sb_a.setDecimals(3)
         sb_a.setValue(float(alpha_deg))
@@ -5290,23 +5816,34 @@ class TubingMaster(QMainWindow):
         sb_a.valueChanged.connect(self._on_die_inventory_field_changed)
         t.setCellWidget(r, _DIE_INV_COL_ALPHA, sb_a)
 
-        sb_lo = QDoubleSpinBox()
+        sb_lo = _DiameterSpinBox()
         sb_lo.setRange(0.0, 999.999)
         sb_lo.setDecimals(4)
-        sb_lo.setValue(float(od_min_mm))
+        sb_lo.setValue(float(id_min_mm))
         self._style_die_inventory_spin(sb_lo)
-        sb_lo.valueChanged.connect(self._on_die_inventory_field_changed)
-        t.setCellWidget(r, _DIE_INV_COL_OD_MIN, sb_lo)
+        t.setCellWidget(r, _DIE_INV_COL_ID_MIN, sb_lo)
 
-        sb_hi = QDoubleSpinBox()
+        sb_hi = _DiameterSpinBox()
         sb_hi.setRange(0.0, 999.999)
         sb_hi.setDecimals(4)
-        sb_hi.setValue(float(od_max_mm))
+        sb_hi.setValue(float(id_max_mm))
         self._style_die_inventory_spin(sb_hi)
-        sb_hi.valueChanged.connect(self._on_die_inventory_field_changed)
-        t.setCellWidget(r, _DIE_INV_COL_OD_MAX, sb_hi)
+        sb_lo.setProperty("prev", float(sb_lo.value()))
+        sb_hi.setProperty("prev", float(sb_hi.value()))
+        sb_lo.valueChanged.connect(lambda _v, a=sb_lo, b=sb_hi: self._on_die_id_band_edited(a, b, True))
+        sb_hi.valueChanged.connect(lambda _v, a=sb_hi, b=sb_lo: self._on_die_id_band_edited(a, b, False))
+        t.setCellWidget(r, _DIE_INV_COL_ID_MAX, sb_hi)
 
-        sb_bl = QDoubleSpinBox()
+        sb_od = _DiameterSpinBox()
+        sb_od.setRange(0.0, 999.999)
+        sb_od.setDecimals(3)
+        sb_od.setValue(float(die_od_mm))
+        sb_od.setToolTip("Outer diameter of the die (insert + casing), for the tool holder. 0 = not set.")
+        self._style_die_inventory_spin(sb_od)
+        sb_od.valueChanged.connect(self._on_die_inventory_field_changed)
+        t.setCellWidget(r, _DIE_INV_COL_DIE_OD, sb_od)
+
+        sb_bl = _DiameterSpinBox()
         sb_bl.setRange(0.0, 500.0)
         sb_bl.setDecimals(4)
         sb_bl.setValue(float(bearing_length_mm))
@@ -5315,13 +5852,25 @@ class TubingMaster(QMainWindow):
         sb_bl.valueChanged.connect(self._on_die_inventory_field_changed)
         t.setCellWidget(r, _DIE_INV_COL_BEAR, sb_bl)
 
-        mat_it = QTableWidgetItem(material)
-        mat_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        t.setItem(r, _DIE_INV_COL_MATERIAL, mat_it)
+        mat_cb = QComboBox()
+        mat_cb.setEditable(True)
+        mat_cb.setMinimumHeight(22)
+        mat_cb.setToolTip("Die material (tungsten carbide, diamond…). Pick one or type your own.")
+        mat_cb.addItem("")
+        mat_cb.addItems(list(DIE_MATERIAL_CHOICES))
+        mat_cb.setCurrentText(material)
+        if mat_cb.lineEdit() is not None:
+            mat_cb.lineEdit().setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mat_cb.currentTextChanged.connect(self._on_die_inventory_field_changed)
+        t.setCellWidget(r, _DIE_INV_COL_MATERIAL, mat_cb)
 
         sup_it = QTableWidgetItem(supplier)
         sup_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         t.setItem(r, _DIE_INV_COL_SUPPLIER, sup_it)
+
+        part_it = QTableWidgetItem(part_no)
+        part_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        t.setItem(r, _DIE_INV_COL_PART_NO, part_it)
 
         wrap = QWidget()
         wl = QHBoxLayout(wrap)
@@ -5334,7 +5883,7 @@ class TubingMaster(QMainWindow):
         wl.addStretch(1)
         t.setCellWidget(r, _DIE_INV_COL_STOCK, wrap)
 
-        sb_qty = QSpinBox()
+        sb_qty = _NoWheelSpinBox()
         sb_qty.setRange(0, 999999)
         sb_qty.setValue(max(0, int(quantity)))
         sb_qty.setToolTip("Number of dies in stock (when In stock is checked).")
@@ -5346,12 +5895,29 @@ class TubingMaster(QMainWindow):
         notes_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         t.setItem(r, _DIE_INV_COL_NOTES, notes_it)
 
+        custom = {str(k): str(v) for k, v in (custom or {}).items()}
+        name_it.setData(_DIE_CUSTOM_ROLE, custom)
+        for i, key in enumerate(self._die_custom_keys):
+            t.setItem(r, _DIE_INV_COL_COUNT + i, self._centered_table_item(custom.get(key, "")))
+
+    def _on_die_id_band_edited(self, edited: QDoubleSpinBox, other: QDoubleSpinBox, edited_is_min: bool) -> None:
+        """Keep ID min ≤ ID max. A new ID min also moves ID max when the die had one size (max = old min)."""
+        new = float(edited.value())
+        prev = float(edited.property("prev") or 0.0)
+        o = float(other.value())
+        crosses = o < new if edited_is_min else o > new
+        if crosses or (edited_is_min and abs(o - prev) < 1e-9):
+            other.blockSignals(True)
+            other.setValue(new)
+            other.blockSignals(False)
+            other.setProperty("prev", new)
+        edited.setProperty("prev", new)
+        self._on_die_inventory_field_changed()
+
     def _load_die_inventory_from_project(self, proj: Dict[str, Any]) -> None:
         raw = proj.get("die_inventory")
         records = normalize_die_records(raw) if raw else []
-        tol = proj.get("die_inventory_angle_tolerance_deg")
         self.die_inv_table.blockSignals(True)
-        self.die_inv_angle_tol.blockSignals(True)
         try:
             self.die_inv_table.setRowCount(0)
             for d in records:
@@ -5363,30 +5929,26 @@ class TubingMaster(QMainWindow):
                     die_id=str(d.get("id") or "") or None,
                     name=str(d.get("name") or "Die"),
                     alpha_deg=float(d.get("alpha_deg", 12.0)),
-                    od_min_mm=float(d.get("od_min_mm", 0.0)),
-                    od_max_mm=float(d.get("od_max_mm", 0.0)),
+                    id_min_mm=float(d.get("id_min_mm", 0.0)),
+                    id_max_mm=float(d.get("id_max_mm", 0.0)),
                     bearing_length_mm=float(
                         d.get("bearing_length_mm", DEFAULT_BEARING_LENGTH_MM)
                     ),
+                    die_od_mm=float(d.get("die_od_mm", 0.0) or 0.0),
+                    part_no=str(d.get("part_no") or ""),
                     material=str(d.get("material") or ""),
                     supplier=str(d.get("supplier") or ""),
                     in_stock=bool(d.get("in_stock", True)),
                     quantity=q_die,
                     notes=str(d.get("notes") or ""),
+                    custom=d.get("custom") or {},
                 )
-            if tol is not None:
-                try:
-                    self.die_inv_angle_tol.setValue(float(tol))
-                except (TypeError, ValueError):
-                    self.die_inv_angle_tol.setValue(DEFAULT_ANGLE_TOLERANCE_DEG)
-            else:
-                self.die_inv_angle_tol.setValue(DEFAULT_ANGLE_TOLERANCE_DEG)
         finally:
-            self.die_inv_angle_tol.blockSignals(False)
             self.die_inv_table.blockSignals(False)
         if self.die_inv_table.rowCount() > 0:
             self.die_inv_table.selectRow(0)
         self._refresh_die_inventory_schematic()
+        self._schedule_die_size_dropdown_refresh()
 
     def _die_inventory_selected_row_index(self) -> int:
         sel = self.die_inv_table.selectionModel().selectedRows()
@@ -5409,14 +5971,14 @@ class TubingMaster(QMainWindow):
         if row < 0:
             lbl.setVisible(True)
             lbl.setText(
-                "Select a row in the table — the diagram will match that die’s α, OD band, and bearing length."
+                "Select a row in the table — the diagram will match that die’s α, bore, and bearing length."
             )
             return
         lbl.setVisible(False)
         lbl.setText("")
 
     def _update_die_inv_entry_od_label(self) -> None:
-        """Entry OD band line above the schematic canvas (not inside the matplotlib frame)."""
+        """Die bore (ID band) line above the schematic canvas (not inside the matplotlib frame)."""
         lbl = self.die_inv_entry_od
         if self.die_inv_table.rowCount() == 0:
             lbl.setText("")
@@ -5425,19 +5987,19 @@ class TubingMaster(QMainWindow):
         if row < 0:
             lbl.setText("")
             return
-        sb_lo = self.die_inv_table.cellWidget(row, _DIE_INV_COL_OD_MIN)
-        sb_hi = self.die_inv_table.cellWidget(row, _DIE_INV_COL_OD_MAX)
+        sb_lo = self.die_inv_table.cellWidget(row, _DIE_INV_COL_ID_MIN)
+        sb_hi = self.die_inv_table.cellWidget(row, _DIE_INV_COL_ID_MAX)
         try:
-            od_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
+            id_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
         except Exception:
-            od_min_mm = 0.0
+            id_min_mm = 0.0
         try:
-            od_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
+            id_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
         except Exception:
-            od_max_mm = 0.0
-        lo = min(od_min_mm, od_max_mm)
-        hi = max(od_min_mm, od_max_mm)
-        lbl.setText(f"Entry OD band (match range): {lo:.4f} – {hi:.4f} mm")
+            id_max_mm = 0.0
+        lo = min(id_min_mm, id_max_mm)
+        hi = max(id_min_mm, id_max_mm)
+        lbl.setText(f"Die bore ID: {lo:.4f} – {hi:.4f} mm" if hi - lo > 1e-9 else f"Die bore ID: {lo:.4f} mm")
 
     def _update_die_inv_stock_badge(self) -> None:
         """Stock status beside the diagram (not drawn inside matplotlib)."""
@@ -5487,21 +6049,22 @@ class TubingMaster(QMainWindow):
                 name_it = self.die_inv_table.item(row, _DIE_INV_COL_NAME)
                 name = (name_it.text() if name_it else "").strip() or "Die"
                 sb_a = self.die_inv_table.cellWidget(row, _DIE_INV_COL_ALPHA)
-                sb_lo = self.die_inv_table.cellWidget(row, _DIE_INV_COL_OD_MIN)
-                sb_hi = self.die_inv_table.cellWidget(row, _DIE_INV_COL_OD_MAX)
+                sb_lo = self.die_inv_table.cellWidget(row, _DIE_INV_COL_ID_MIN)
+                sb_hi = self.die_inv_table.cellWidget(row, _DIE_INV_COL_ID_MAX)
                 sb_bl = self.die_inv_table.cellWidget(row, _DIE_INV_COL_BEAR)
                 try:
                     alpha_deg = float(sb_a.value()) if isinstance(sb_a, QDoubleSpinBox) else 12.0
                 except Exception:
                     alpha_deg = 12.0
                 try:
-                    od_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
+                    id_min_mm = float(sb_lo.value()) if isinstance(sb_lo, QDoubleSpinBox) else 0.0
                 except Exception:
-                    od_min_mm = 0.0
+                    id_min_mm = 0.0
                 try:
-                    od_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
+                    id_max_mm = float(sb_hi.value()) if isinstance(sb_hi, QDoubleSpinBox) else 0.0
                 except Exception:
-                    od_max_mm = 0.0
+                    id_max_mm = 0.0
+                bore = die_size_mm({"id_min_mm": id_min_mm, "id_max_mm": id_max_mm})
                 try:
                     bl = float(sb_bl.value()) if isinstance(sb_bl, QDoubleSpinBox) else DEFAULT_BEARING_LENGTH_MM
                 except Exception:
@@ -5510,8 +6073,9 @@ class TubingMaster(QMainWindow):
                     DieSchematicSpec(
                         alpha_deg=alpha_deg,
                         bearing_length_mm=bl,
-                        od_min_mm=od_min_mm,
-                        od_max_mm=od_max_mm,
+                        # The inventory keeps the bore only; the entry cone is drawn illustratively.
+                        od_min_mm=bore,
+                        od_max_mm=bore * 1.2,
                         name=name,
                     )
                 )
@@ -5521,10 +6085,85 @@ class TubingMaster(QMainWindow):
 
     def _die_inventory_add_row(self) -> None:
         self._append_die_inventory_row()
+        self._schedule_die_size_dropdown_refresh()
         r = self.die_inv_table.rowCount() - 1
         self.die_inv_table.selectRow(r)
-        self._refresh_die_availability_row_styles()
         self._refresh_die_inventory_schematic()
+
+    def _die_inventory_import_excel(self) -> None:
+        from tubing_master.die_import import read_dies_from_excel
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import dies from Excel", "", "Excel workbook (*.xlsx *.xlsm)"
+        )
+        if not path:
+            return
+        try:
+            records, warnings = read_dies_from_excel(
+                path, {lab: k for k, lab in self._plant_columns(TABLE_DIES)}
+            )
+        except ImportError:
+            QMessageBox.warning(
+                self, "Import dies", "openpyxl is required for Excel import. Install with: pip install openpyxl"
+            )
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "Import dies", f"Could not read the workbook:\n{exc}")
+            return
+        if not records:
+            QMessageBox.information(self, "Import dies", "No die rows were found under the header row.")
+            return
+        replace = False
+        existing = self.die_inv_table.rowCount()
+        if existing:
+            mb = QMessageBox(self)
+            mb.setIcon(QMessageBox.Icon.Question)
+            mb.setWindowTitle("Import dies")
+            mb.setText(f"Found {len(records)} die(s). The inventory already lists {existing}.")
+            add_btn = mb.addButton("Add To List", QMessageBox.ButtonRole.AcceptRole)
+            replace_btn = mb.addButton("Replace List", QMessageBox.ButtonRole.DestructiveRole)
+            mb.addButton(QMessageBox.StandardButton.Cancel)
+            mb.exec()
+            if mb.clickedButton() not in (add_btn, replace_btn):
+                return
+            replace = mb.clickedButton() is replace_btn
+        self.die_inv_table.blockSignals(True)
+        try:
+            if replace:
+                self.die_inv_table.setRowCount(0)
+            for rec in records:
+                self._append_die_inventory_row(**rec)
+        finally:
+            self.die_inv_table.blockSignals(False)
+        self.die_inv_table.selectRow(self.die_inv_table.rowCount() - len(records))
+        self._update_die_inv_stock_badge()
+        self._refresh_die_inventory_schematic()
+        self._schedule_die_size_dropdown_refresh()
+        msg = f"Imported {len(records)} die(s) from {Path(path).name}. They are saved with the project."
+        if warnings:
+            msg += "\n\n" + "\n".join(warnings[:10])
+            if len(warnings) > 10:
+                msg += f"\n… and {len(warnings) - 10} more."
+        QMessageBox.information(self, "Import dies", msg)
+
+    def _die_inventory_save_excel_template(self) -> None:
+        from tubing_master.die_import import write_die_import_template
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save die import template", "die_inventory_template.xlsx", "Excel workbook (*.xlsx)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            write_die_import_template(
+                path, [(k, lab) for k, lab in self._plant_columns(TABLE_DIES)]
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Die import template", f"Could not save the template:\n{exc}")
+            return
+        QMessageBox.information(self, "Die import template", f"Saved:\n{path}")
 
     def _die_inventory_remove_selected_row(self) -> None:
         t = self.die_inv_table
@@ -5534,12 +6173,12 @@ class TubingMaster(QMainWindow):
             return
         for r in sel:
             t.removeRow(r)
-        self._refresh_die_availability_row_styles()
         self._refresh_die_inventory_schematic()
+        self._schedule_die_size_dropdown_refresh()
 
     def _prioritize_inventory_dies_for_non_final_passes(self) -> None:
         """
-        When die inventory is populated, set semi-die α on passes 1…n−1 from matching shop dies (OD band).
+        When die inventory is populated, set semi-die α on passes 1…n−1 from matching shop dies (die bore).
 
         The last drawing pass is left unchanged so Fit / final trim can use a different tooling angle.
         """
@@ -5577,7 +6216,7 @@ class TubingMaster(QMainWindow):
             QMessageBox.information(
                 self,
                 "Die inventory",
-                "Add at least one die with OD min/max covering the pass entry annulus OD.",
+                "Add at least one die whose ID min/max fits the pass die size.",
             )
             return
         die_by_pass: Dict[int, Dict[str, Any]] = {}
@@ -5603,7 +6242,7 @@ class TubingMaster(QMainWindow):
             if dr is None:
                 continue
             a = float(dr.get("alpha_deg", 0.0))
-            od = float(dr.get("od_before", 0.0))
+            od = float(dr.get("od_after", 0.0))
             na = snap_alpha_deg_from_inventory(a, od, inv)
             if na is None:
                 continue
@@ -5638,7 +6277,7 @@ class TubingMaster(QMainWindow):
             ):
                 it = self.table.item(row, _COL_OUTPUT_ID)
                 id_cur = (it.text() if it is not None else "").strip()
-                if id_cur and id_cur != "—" and not self._is_sink_drawing_method():
+                if id_cur and id_cur != "—" and not self._is_sink_for_schedule_row(row):
                     try:
                         self._sync_mandrel_plug_cell_from_output_id_mm(row, float(id_cur))
                     except ValueError:
@@ -5646,12 +6285,18 @@ class TubingMaster(QMainWindow):
                 return
             self.table.setItem(row, _COL_OUTPUT_OD, self._centered_table_item(od_txt))
             self.table.setItem(row, _COL_OUTPUT_ID, self._centered_table_item(id_txt))
+            # Die size = the pass's output OD (what the die must be).
+            self.table.setItem(
+                row,
+                _COL_SEMI_DIE_ANGLE,
+                self._centered_table_item(od_txt if self._pass_schedule_row_is_draw_pass(row) else "", read_only=True),
+            )
             ot = od_txt.strip()
             it = id_txt.strip()
             if ot == "—" or it == "—":
                 self._set_mandrel_plug_placeholder(row)
                 return
-            if self._is_sink_drawing_method():
+            if self._is_sink_for_schedule_row(row):
                 self._set_mandrel_plug_placeholder(row)
                 return
             try:
@@ -5661,6 +6306,7 @@ class TubingMaster(QMainWindow):
                 return
             self._sync_mandrel_plug_cell_from_output_id_mm(row, id_mm)
 
+        self._apply_chosen_die_sizes()
         self.table.blockSignals(True)
         try:
             self._sync_pass_schedule_incoming_row_outputs()
@@ -5679,6 +6325,11 @@ class TubingMaster(QMainWindow):
             for row in range(self.table.rowCount()):
                 if self._is_pass_schedule_incoming_row(row):
                     continue
+                if is_geometry_holding_process_kind(self._pass_schedule_row_kind(row)):
+                    for c in (_COL_OUTPUT_OD, _COL_OUTPUT_ID):
+                        self.table.setItem(row, c, self._centered_table_item("", read_only=True))
+                    self._set_mandrel_plug_placeholder(row)
+                    continue
                 if err:
                     _set_out(row, "—", "—", force=True)
                     continue
@@ -5695,11 +6346,200 @@ class TubingMaster(QMainWindow):
                 else:
                     # Auxiliary processes keep tube size from the previous drawing exit.
                     _set_out(row, last_od, last_id)
+            inv = self._die_inventory_as_dicts() if getattr(self, "die_inv_table", None) is not None else []
+            for row in range(self.table.rowCount()):
+                if inv and not err and row in valid_rows and row in self._die_calc_od_by_row:
+                    self._install_die_size_combo(row, inv)
+                    # The dropdown is see-through on macOS: keep the cell underneath empty, like the other columns.
+                    cell = self.table.item(row, _COL_SEMI_DIE_ANGLE)
+                    if cell is not None and cell.text():
+                        cell.setText("")
+                elif isinstance(self.table.cellWidget(row, _COL_SEMI_DIE_ANGLE), QComboBox):
+                    self.table.removeCellWidget(row, _COL_SEMI_DIE_ANGLE)
         finally:
             self.table.blockSignals(False)
         self.table.viewport().update()
 
+    def _pass_row_die(self, row: int) -> Dict[str, Any] | None:
+        h = self.table.verticalHeaderItem(row)
+        die = h.data(_DIE_ROLE) if h is not None else None
+        return dict(die) if isinstance(die, dict) and die else None
+
+    def _set_pass_row_die(self, row: int, die: Dict[str, Any] | None) -> None:
+        h = self.table.verticalHeaderItem(row)
+        if h is None:
+            if not die:
+                return
+            h = QTableWidgetItem("")
+            self.table.setVerticalHeaderItem(row, h)
+        h.setData(_DIE_ROLE, dict(die) if die else None)
+
+    def _apply_chosen_die_sizes(self) -> None:
+        """Walk the drawing passes; a pass with a chosen die gets the r that makes its exit OD the die bore.
+
+        Also records each pass's entry OD and calculated (no-die) exit OD for the Die Size dropdown.
+        """
+        self._die_entry_od_by_row = {}
+        self._die_calc_od_by_row = {}
+        od = float(self.in_od_mm.value())
+        if od <= 0.0:
+            return
+        self._die_size_applying = True
+        try:
+            for row in range(self.table.rowCount()):
+                if self._is_pass_schedule_incoming_row(row):
+                    continue
+                r = self._pass_row_area_reduction_fraction(row)
+                if r <= 0.0:
+                    continue
+                self._die_entry_od_by_row[row] = od
+                die = self._pass_row_die(row)
+                if die:
+                    r_calc = float(die.get("r_calc", r) or r)
+                    self._die_calc_od_by_row[row] = od * math.sqrt(max(0.0, 1.0 - r_calc))
+                    new_r = area_reduction_for_exit_od(od, float(die.get("size_mm", 0.0)))
+                    if new_r is None or new_r > 0.9999:
+                        # The die no longer fits after upstream changes: back to the calculated size.
+                        self._set_pass_row_die(row, None)
+                        new_r = r_calc
+                    if abs(new_r - r) > 1e-9:
+                        self._set_pass_row_area_reduction_spin_programmatic(row, new_r)
+                    r = new_r
+                    od *= math.sqrt(max(0.0, 1.0 - r))
+                else:
+                    od *= math.sqrt(max(0.0, 1.0 - r))
+                    self._die_calc_od_by_row[row] = od
+        finally:
+            self._die_size_applying = False
+
+    def _install_die_size_combo(self, row: int, inv: list[Dict[str, Any]]) -> None:
+        """Die Size dropdown: the calculated size plus the listed dies nearest to it."""
+        col = _COL_SEMI_DIE_ANGLE
+        calc = float(self._die_calc_od_by_row[row])
+        chosen = self._pass_row_die(row)
+        entries: list[tuple[str, Any, str]] = [
+            (f"{calc:.4f} (calculated)", None, "Die size from the analytical schedule (no inventory die chosen).")
+        ]
+
+        def _entry(d: Dict[str, Any], suffix: str = "") -> tuple[str, Any, str]:
+            size = die_size_mm(d)
+            name = str(d.get("name") or "Die")
+            stock = bool(d.get("in_stock", True))
+            label = f"{size:.4f} — {name}" + ("" if stock else " (not in stock)") + suffix
+            data = {
+                "id": str(d.get("id") or ""),
+                "name": name,
+                "size_mm": float(size),
+                "alpha_deg": float(d.get("alpha_deg", 0.0) or 0.0),
+            }
+            lo, hi = float(d.get("id_min_mm", 0.0)), float(d.get("id_max_mm", 0.0))
+            extras = [
+                f"die OD {float(d.get('die_od_mm', 0.0)):.3f} mm" if float(d.get("die_od_mm", 0.0) or 0.0) > 0 else "",
+                str(d.get("material") or ""),
+                str(d.get("supplier") or ""),
+                f"part {d.get('part_no')}" if d.get("part_no") else "",
+            ]
+            tip = (
+                f"{name}: bore ID {lo:.4f} – {hi:.4f} mm, α = {data['alpha_deg']:.2f}°, "
+                f"{'in stock' if stock else 'not in stock'} (qty {int(d.get('quantity', 0) or 0)}). "
+                f"{size - calc:+.4f} mm vs calculated."
+            )
+            extras += [
+                f"{lab}: {d['custom'][k]}" for k, lab in die_cols if (d.get("custom") or {}).get(k)
+            ]
+            extra_txt = ", ".join(x for x in extras if x)
+            if extra_txt:
+                tip += f"\n{extra_txt}"
+            return label, data, tip
+
+        current = 0
+        die_cols = self._plant_columns(TABLE_DIES)
+        for d in nearest_dies(calc, inv):
+            entries.append(_entry(d))
+            if chosen and str(d.get("id") or "") == str(chosen.get("id") or ""):
+                current = len(entries) - 1
+        if chosen and current == 0:
+            match = [d for d in inv if str(d.get("id") or "") == str(chosen.get("id") or "")]
+            if match:
+                entries.append(_entry(match[0]))
+            else:
+                gone = {"name": chosen.get("name", "Die"), "id_min_mm": chosen.get("size_mm", 0.0),
+                        "id_max_mm": chosen.get("size_mm", 0.0), "alpha_deg": chosen.get("alpha_deg", 0.0)}
+                entries.append(_entry(gone, " (not in list)"))
+                entries[-1][1]["id"] = str(chosen.get("id") or "")
+            current = len(entries) - 1
+
+        sig = "\n".join(e[0] for e in entries) + f"#{current}"
+        old = self.table.cellWidget(row, col)
+        if isinstance(old, QComboBox) and old.property("die_sig") == sig:
+            return
+        cb = QComboBox()
+        cb.setMinimumHeight(22)
+        cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for label, data, tip in entries:
+            cb.addItem(label, data)
+            cb.setItemData(cb.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        cb.setCurrentIndex(current)
+        cb.setProperty("die_sig", sig)
+        cb.setProperty("committed_index", current)
+        cb.activated.connect(
+            lambda i, w=cb, rr=row: self._on_die_size_combo_activated(self._row_for_schedule_cell_widget(w, col, rr), w, i)
+        )
+        self.table.setCellWidget(row, col, cb)
+
+    def _on_die_size_combo_activated(self, row: int, cb: QComboBox, index: int) -> None:
+        if row < 0:
+            return
+        data = cb.itemData(index)
+        prev = self._pass_row_die(row)
+        r_now = self._pass_row_area_reduction_fraction(row)
+        a_now = self._pass_row_semi_die_angle_deg(row)
+        if not isinstance(data, dict):
+            if not prev:
+                return
+            self._set_pass_row_die(row, None)
+            self._die_size_applying = True
+            try:
+                self._set_pass_row_area_reduction_spin_programmatic(row, float(prev.get("r_calc", r_now)))
+                self._set_pass_row_semi_die_angle_spin_programmatic(row, float(prev.get("alpha_calc", a_now)))
+            finally:
+                self._die_size_applying = False
+        else:
+            entry_od = self._die_entry_od_by_row.get(row, 0.0)
+            size = float(data.get("size_mm", 0.0))
+            new_r = area_reduction_for_exit_od(entry_od, size)
+            if new_r is None or new_r > 0.9999:
+                QMessageBox.warning(
+                    self,
+                    "Die size",
+                    f"A {size:.4f} mm die cannot be used here: the tube enters this pass at {entry_od:.4f} mm OD.",
+                )
+                cb.setCurrentIndex(int(cb.property("committed_index") or 0))
+                return
+            die = dict(data)
+            die["r_calc"] = float(prev.get("r_calc", r_now)) if prev else r_now
+            die["alpha_calc"] = float(prev.get("alpha_calc", a_now)) if prev else a_now
+            self._die_size_applying = True
+            try:
+                self._set_pass_row_area_reduction_spin_programmatic(row, new_r)
+                if die["alpha_deg"] > 0.0:
+                    self._set_pass_row_semi_die_angle_spin_programmatic(row, die["alpha_deg"])
+            finally:
+                self._die_size_applying = False
+            self._set_pass_row_die(row, die)
+            self._set_pass_cell_user_set(row, _COL_AREA_REDUCTION)
+        cb.setProperty("committed_index", index)
+        self._schedule_edits_locked = True
+        QTimer.singleShot(0, self._refresh_schedule_visuals)
+
     def _schedule_row_equipment_text(self, row: int) -> str:
+        cb = self.table.cellWidget(row, _COL_PS_EQUIPMENT)
+        if isinstance(cb, QComboBox):
+            data = cb.currentData()
+            if data == _EQUIPMENT_OTHER_DATA:
+                prev = cb.property("committed_index")
+                data = cb.itemData(int(prev)) if prev is not None else ""
+            return str(data or "").strip()
         it = self.table.item(row, _COL_PS_EQUIPMENT)
         return it.text().strip() if it is not None else ""
 
@@ -5708,7 +6548,7 @@ class TubingMaster(QMainWindow):
         return it.text().strip() if it is not None else ""
 
     def _bom_step_label_for_schedule_row(self, row: int) -> str:
-        """Step label aligned with Pass schedule vertical header (Incoming / Pass n / Annealing…)."""
+        """Step label aligned with Pass schedule vertical header (Incoming / Sink 1 / Annealing 2…)."""
         h = self.table.verticalHeaderItem(row)
         if h is not None:
             txt = (h.text() or "").strip()
@@ -5717,24 +6557,22 @@ class TubingMaster(QMainWindow):
         if self._is_pass_schedule_incoming_row(row):
             return "Incoming"
         kind = self._pass_schedule_row_kind(row)
-        if kind == "drawing" and self._pass_row_area_reduction_fraction(row) > 0:
-            return self._pass_display_number_for_schedule_row(row, row)
-        if is_auxiliary_process_kind(kind):
-            return process_kind_display_label(kind)
-        return str(row)
+        method = self.drawing_method_combo.currentText() if getattr(self, "drawing_method_combo", None) else ""
+        return f"{process_kind_step_prefix(kind, fallback_method=method)} {row}"
 
     def _bom_notes_for_schedule_row(self, row: int, *, kind: str) -> str:
-        """Compose BOM Notes from HT fields (when relevant) and schedule notes."""
+        """Compose BOM Notes from HT fields (on Annealing rows or when gas is selected) and schedule notes."""
         parts: list[str] = []
         temp = self._pass_row_ht_temperature_int(row)
         hold = self._pass_row_ht_time_int(row)
         gas = self._pass_row_ht_gas_selection_text(row)
-        show_ht = kind in ("annealing", "drawing") or bool(gas) or hold > 0
-        if show_ht and (kind == "annealing" or kind == "drawing" or gas or hold > 0 or temp > 0):
+        if kind == "annealing":
             ht = f"T={temp} °C, {hold} min"
             if gas:
                 ht += f", {gas}"
             parts.append(ht)
+        elif gas:
+            parts.append(gas)
         note = self._schedule_row_notes_text(row)
         if note:
             parts.append(note)
@@ -5782,7 +6620,7 @@ class TubingMaster(QMainWindow):
             is_draw = (not is_incoming) and self._pass_schedule_row_is_draw_pass(sch_row)
             if is_incoming:
                 kind = self._pass_schedule_row_kind(sch_row) or "reducer"
-                if kind == "drawing":
+                if is_drawing_process_kind(kind):
                     kind = "reducer"
             else:
                 kind = self._pass_schedule_row_kind(sch_row)
@@ -5840,9 +6678,7 @@ class TubingMaster(QMainWindow):
                 die_size = "—"
                 alpha = "—"
                 lub = "—"
-                mandrel = self._pass_row_mandrel_plug_mm_display(sch_row)
-                if mandrel == "—" and size_ok and not self._is_sink_drawing_method():
-                    mandrel = f"{id_a:.4f}"
+                mandrel = "—"
                 if size_ok:
                     od_b_s, id_b_s = f"{od_b:.4f}", f"{id_b:.4f}"
                     od_a_s, id_a_s = f"{od_a:.4f}", f"{id_a:.4f}"
@@ -5932,13 +6768,13 @@ class TubingMaster(QMainWindow):
             "out_id_mm": float(self.out_id_mm.value()),
             "material": self.material_combo.currentText(),
             "drawing_method": self.drawing_method_combo.currentText(),
+            "preferred_area_reduction_pct": float(self.preferred_area_reduction_spin.value()),
             "pass_schedule": {
                 "simulation_backend": self._simulation_backend_kind(),
                 "incoming_process": self._pass_schedule_incoming_process_dict(),
                 "passes": pass_rows,
             },
             "die_inventory": self._die_inventory_as_dicts(),
-            "die_inventory_angle_tolerance_deg": float(self.die_inv_angle_tol.value()),
         }
         if self._material_property_overrides:
             out["material_property_overrides"] = dict(self._material_property_overrides)
@@ -5966,7 +6802,842 @@ class TubingMaster(QMainWindow):
             "It will be included in Save To History and Save As New… exports.",
         )
 
+    def _build_equipments_tab(self) -> QWidget:
+        tab = QWidget()
+        root = QVBoxLayout(tab)
+        title = QLabel("Plant Process Types, Equipment And Consumables")
+        _f = title.font()
+        _f.setBold(True)
+        title.setFont(_f)
+        root.addWidget(title)
+        hint = QLabel(
+            "Maintain the process types and the equipment your plant has for each. Built-in types "
+            "(drawing methods, Reducer, Annealing, Straightening, Sandblasting, Cutting, Cleaning) are fixed; add your own "
+            "types such as Pickling or Cutting — they appear in Edit / Insert Process on the Pass Schedule "
+            "and never change tube size. Lubricants lists the lubricants in stock with their friction μ — they "
+            "appear in the Lubricant column of the Pass Schedule. Double-click a name or value to edit it. "
+            "Right-click any column header to rename, add or remove columns. Click Save to keep your changes."
+        )
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        body = QHBoxLayout()
+        cat_box = QGroupBox("Process Type / Consumable")
+        cat_l = QVBoxLayout(cat_box)
+        self.equipment_category_list = QListWidget()
+        self.equipment_category_list.setFixedWidth(260)
+        cat_l.addWidget(self.equipment_category_list, 1)
+        self.process_type_controls = QWidget()
+        type_box = QVBoxLayout(self.process_type_controls)
+        type_box.setContentsMargins(0, 0, 0, 0)
+        type_row = QHBoxLayout()
+        self.process_type_name_edit = QLineEdit()
+        self.process_type_name_edit.setPlaceholderText("New process type (e.g. Pickling)")
+        self.process_type_name_edit.returnPressed.connect(self._on_process_type_add)
+        add_type_btn = QPushButton("Add Type")
+        add_type_btn.clicked.connect(self._on_process_type_add)
+        type_row.addWidget(self.process_type_name_edit, 1)
+        type_row.addWidget(add_type_btn)
+        type_box.addLayout(type_row)
+        del_type_btn = QPushButton("Delete Type")
+        del_type_btn.setToolTip("Delete the selected plant-defined process type (built-in types and Lubricants are fixed).")
+        del_type_btn.clicked.connect(self._on_process_type_delete)
+        type_box.addWidget(del_type_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        cat_l.addWidget(self.process_type_controls)
+        body.addWidget(cat_box, 0)
+
+        eq_box = QGroupBox("Equipment")
+        self.equipment_list_box = eq_box
+        eq_l = QVBoxLayout(eq_box)
+        self.equipment_table = self._make_plant_detail_table()
+        self._install_plant_table_header_menu(
+            self.equipment_table,
+            lambda: TABLE_GASES if self._equipment_current_category() == _GASES_CATEGORY else TABLE_EQUIPMENT,
+        )
+        eq_l.addWidget(self.equipment_table, 1)
+        add_row = QHBoxLayout()
+        self.equipment_name_edit = QLineEdit()
+        self.equipment_name_edit.setPlaceholderText("New equipment name (e.g. Drawbench #3, 30 t)")
+        self.equipment_name_edit.returnPressed.connect(self._on_equipment_add)
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self._on_equipment_add)
+        add_row.addWidget(self.equipment_name_edit, 1)
+        add_row.addWidget(add_btn)
+        eq_l.addLayout(add_row)
+        btn_row = QHBoxLayout()
+        for text, slot in (
+            ("Remove", self._on_equipment_remove),
+            ("Move Up", lambda: self._on_equipment_move(-1)),
+            ("Move Down", lambda: self._on_equipment_move(1)),
+        ):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        eq_l.addLayout(btn_row)
+        self.equipment_stack = QStackedWidget()
+        self.equipment_stack.addWidget(eq_box)
+        self.equipment_stack.addWidget(self._build_lubricant_stock_box())
+        self.equipment_stack.addWidget(self._die_inventory_page)
+        body.addWidget(self.equipment_stack, 1)
+        root.addLayout(body, 1)
+
+        save_row = QHBoxLayout()
+        self.equipment_status_label = QLabel("")
+        self.equipment_status_label.setStyleSheet("color: #b45309;")
+        save_row.addWidget(self.equipment_status_label, 1)
+        reset_btn = QPushButton("Restore Defaults…")
+        reset_btn.setToolTip(
+            "Load the built-in equipment presets, default lubricants and protective gases, and remove plant-defined types (then Save)."
+        )
+        reset_btn.clicked.connect(self._on_equipment_reset)
+        save_row.addWidget(reset_btn)
+        self.equipment_save_btn = QPushButton("Save")
+        self.equipment_save_btn.setToolTip("Save process types, equipment, lubricants and protective gases to this computer.")
+        self.equipment_save_btn.clicked.connect(self._save_equipment_catalog)
+        save_row.addWidget(self.equipment_save_btn)
+        root.addLayout(save_row)
+
+        self._equipment_catalog: dict[str, list[str]] = {}
+        # {category: {name lower-case: {model, parameters, description}}} / {lubricant lower-case: {...}}
+        self._equipment_details: dict[str, dict[str, dict[str, str]]] = {}
+        self._lubricant_details: dict[str, dict[str, str]] = {}
+        self._gas_details: dict[str, dict[str, str]] = {}
+        self._equipment_custom_types: list[tuple[str, str]] = []
+        self._lubricants: list[tuple[str, float]] = []
+        self._equipment_dirty = False
+        self._equipment_populating = False
+        self.equipment_category_list.currentRowChanged.connect(lambda _r: self._populate_equipment_list())
+        self.equipment_category_list.itemChanged.connect(self._on_process_type_renamed)
+        self.equipment_table.itemChanged.connect(self._on_equipment_item_changed)
+        self.lubricant_table.itemChanged.connect(self._on_lubricant_item_changed)
+        self._reload_equipment_catalog()
+        return tab
+
+    def _build_lubricant_stock_box(self) -> QGroupBox:
+        from tubing_master.plant_equipment import LUBRICANT_MU_MAX, LUBRICANT_MU_MIN
+
+        box = QGroupBox("Lubricants In Stock")
+        lay = QVBoxLayout(box)
+        self.lubricant_table = self._make_plant_detail_table()
+        self._install_plant_table_header_menu(self.lubricant_table, lambda: TABLE_LUBRICANTS)
+        lay.addWidget(self.lubricant_table, 1)
+        add_row = QHBoxLayout()
+        self.lubricant_name_edit = QLineEdit()
+        self.lubricant_name_edit.setPlaceholderText("New lubricant type (e.g. Drawing oil, Dry soap powder)")
+        self.lubricant_name_edit.returnPressed.connect(self._on_lubricant_add)
+        self.lubricant_mu_spin = QDoubleSpinBox()
+        self.lubricant_mu_spin.setRange(LUBRICANT_MU_MIN, LUBRICANT_MU_MAX)
+        self.lubricant_mu_spin.setDecimals(3)
+        self.lubricant_mu_spin.setSingleStep(0.005)
+        self.lubricant_mu_spin.setValue(0.06)
+        self.lubricant_mu_spin.setPrefix("μ = ")
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self._on_lubricant_add)
+        add_row.addWidget(self.lubricant_name_edit, 1)
+        add_row.addWidget(self.lubricant_mu_spin)
+        add_row.addWidget(add_btn)
+        lay.addLayout(add_row)
+        btn_row = QHBoxLayout()
+        for text, slot in (
+            ("Remove", self._on_lubricant_remove),
+            ("Move Up", lambda: self._on_lubricant_move(-1)),
+            ("Move Down", lambda: self._on_lubricant_move(1)),
+        ):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+        return box
+
+    def _make_plant_detail_table(self) -> QTableWidget:
+        """Table for a plant list; its columns come from the plant's layout (see ``_apply_plant_table_columns``)."""
+        t = QTableWidget(0, 1)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        t.setWordWrap(True)
+        t.verticalHeader().setVisible(False)
+        t.horizontalHeader().setStretchLastSection(True)
+        t.setToolTip(
+            "Double-click a cell to edit. Right-click a column header to rename, add or remove columns "
+            "(double-click a header to rename it)."
+        )
+        return t
+
+    def _plant_columns(self, table: str) -> list[tuple[str, str]]:
+        from tubing_master.plant_equipment import load_table_columns
+
+        cache = self.__dict__.setdefault("_table_columns", {})
+        if table not in cache:
+            cache[table] = load_table_columns(table)
+        return list(cache[table])
+
+    def _apply_plant_table_columns(self, t: QTableWidget, table: str) -> list[tuple[str, str]]:
+        cols = self._plant_columns(table)
+        sig = repr(cols)
+        if t.property("columns_sig") != sig:
+            t.setColumnCount(len(cols))
+            t.setHorizontalHeaderLabels([lab for _k, lab in cols])
+            hh = t.horizontalHeader()
+            for c, (key, _lab) in enumerate(cols):
+                hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+                t.setColumnWidth(c, 200 if key == "name" else 90 if key == "mu" else 160)
+            t.setProperty("columns_sig", sig)
+        return cols
+
+    @staticmethod
+    def _set_detail_value(store: dict[str, dict[str, str]], name: str, key: str, value: str) -> bool:
+        d = dict(store.get(name.lower(), {}))
+        if d.get(key, "") == value:
+            return False
+        if value:
+            d[key] = value
+        else:
+            d.pop(key, None)
+        if d:
+            store[name.lower()] = d
+        else:
+            store.pop(name.lower(), None)
+        return True
+
+    def _populate_lubricant_table(self, select: int | None = None) -> None:
+        t = self.lubricant_table
+        self._equipment_populating = True
+        try:
+            cols = self._apply_plant_table_columns(t, TABLE_LUBRICANTS)
+            t.setRowCount(len(self._lubricants))
+            for i, (name, mu) in enumerate(self._lubricants):
+                details = self._lubricant_details.get(name.lower(), {})
+                for c, (key, _lab) in enumerate(cols):
+                    if key == "name":
+                        t.setItem(i, c, QTableWidgetItem(name))
+                    elif key == "mu":
+                        t.setItem(i, c, self._centered_table_item(f"{mu:g}"))
+                    else:
+                        t.setItem(i, c, QTableWidgetItem(details.get(key, "")))
+            t.resizeRowsToContents()
+        finally:
+            self._equipment_populating = False
+        if select is not None and 0 <= select < t.rowCount():
+            t.selectRow(select)
+
+    def _on_lubricant_add(self) -> None:
+        name = self.lubricant_name_edit.text().strip()
+        if not name:
+            return
+        if any(n.lower() == name.lower() for n, _m in self._lubricants):
+            QMessageBox.information(self, "Equipments & Consumables", f"“{name}” is already in the lubricant list.")
+            return
+        self._lubricants.append((name, float(self.lubricant_mu_spin.value())))
+        self.lubricant_name_edit.clear()
+        self._populate_lubricant_table(select=len(self._lubricants) - 1)
+        self._set_equipment_dirty(True)
+
+    def _on_lubricant_remove(self) -> None:
+        row = self.lubricant_table.currentRow()
+        if not (0 <= row < len(self._lubricants)):
+            return
+        name, _mu = self._lubricants.pop(row)
+        self._lubricant_details.pop(name.lower(), None)
+        self._populate_lubricant_table(select=min(row, len(self._lubricants) - 1))
+        self._set_equipment_dirty(True)
+
+    def _on_lubricant_move(self, delta: int) -> None:
+        row = self.lubricant_table.currentRow()
+        dest = row + delta
+        if not (0 <= row < len(self._lubricants)) or not (0 <= dest < len(self._lubricants)):
+            return
+        lubs = self._lubricants
+        lubs[row], lubs[dest] = lubs[dest], lubs[row]
+        self._populate_lubricant_table(select=dest)
+        self._set_equipment_dirty(True)
+
+    def _on_lubricant_item_changed(self, item: QTableWidgetItem) -> None:
+        from tubing_master.plant_equipment import LUBRICANT_MU_MAX, LUBRICANT_MU_MIN
+
+        if self._equipment_populating:
+            return
+        row = item.row()
+        if not (0 <= row < len(self._lubricants)):
+            return
+        name, mu = self._lubricants[row]
+        text = item.text().strip()
+        cols = self._plant_columns(TABLE_LUBRICANTS)
+        key = cols[item.column()][0] if 0 <= item.column() < len(cols) else ""
+        if key not in ("name", "mu"):
+            if key and self._set_detail_value(self._lubricant_details, name, key, text):
+                self._set_equipment_dirty(True)
+            return
+        if key == "name":
+            ok = bool(text) and not any(
+                i != row and n.lower() == text.lower() for i, (n, _m) in enumerate(self._lubricants)
+            )
+            new = (text, mu)
+        else:
+            try:
+                v = float(text)
+            except ValueError:
+                v = -1.0
+            ok = LUBRICANT_MU_MIN <= v <= LUBRICANT_MU_MAX
+            new = (name, v)
+        if not ok:
+            QTimer.singleShot(0, lambda: self._populate_lubricant_table(select=row))
+            return
+        if new != self._lubricants[row]:
+            if new[0] != name and name.lower() in self._lubricant_details:
+                self._lubricant_details[new[0].lower()] = self._lubricant_details.pop(name.lower())
+            self._lubricants[row] = new
+            self._set_equipment_dirty(True)
+
+    def _equipment_current_category(self) -> str:
+        it = self.equipment_category_list.currentItem()
+        return str(it.data(Qt.ItemDataRole.UserRole)) if it is not None else ""
+
+    def _set_equipment_dirty(self, dirty: bool) -> None:
+        self._equipment_dirty = bool(dirty)
+        self.equipment_status_label.setText("Unsaved changes — click Save to keep them." if dirty else "")
+        self.equipment_save_btn.setEnabled(bool(dirty))
+
+    def _reload_equipment_catalog(self) -> None:
+        from tubing_master.plant_equipment import (
+            custom_process_types,
+            load_equipment_details,
+            load_gas_details,
+            load_lubricant_details,
+            load_lubricants,
+            load_managed_equipment,
+            load_protective_gases,
+        )
+
+        self._equipment_catalog = load_managed_equipment()
+        self._equipment_catalog[_GASES_CATEGORY] = load_protective_gases()
+        self._equipment_custom_types = custom_process_types()
+        self._lubricants = load_lubricants()
+        self._equipment_details = load_equipment_details()
+        self._lubricant_details = load_lubricant_details()
+        self._gas_details = load_gas_details()
+        self._table_columns = {}
+        self._apply_die_columns()
+        self._rebuild_equipment_category_list(self._equipment_current_category())
+        self._set_equipment_dirty(False)
+
+    def _rebuild_equipment_category_list(self, select_key: str = "") -> None:
+        from tubing_master.plant_equipment import EQUIPMENT_CATEGORIES
+
+        lst = self.equipment_category_list
+        lst.blockSignals(True)
+        try:
+            lst.clear()
+            for cat, label in list(EQUIPMENT_CATEGORIES) + list(self._equipment_custom_types):
+                it = QListWidgetItem(label)
+                it.setData(Qt.ItemDataRole.UserRole, cat)
+                if cat.startswith("custom_"):
+                    it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+                    it.setToolTip("Plant-defined process type (double-click to rename).")
+                else:
+                    it.setToolTip("Built-in process type.")
+                lst.addItem(it)
+            lub = QListWidgetItem("Lubricants")
+            lub.setData(Qt.ItemDataRole.UserRole, _LUBRICANTS_CATEGORY)
+            lub.setToolTip("Lubricants in stock (consumable), with their friction μ.")
+            lst.addItem(lub)
+            gas = QListWidgetItem("Protective Gases")
+            gas.setData(Qt.ItemDataRole.UserRole, _GASES_CATEGORY)
+            gas.setToolTip("Protective atmospheres used for heat treatment (consumable).")
+            lst.addItem(gas)
+            dies = QListWidgetItem("Dies")
+            dies.setData(Qt.ItemDataRole.UserRole, _DIES_CATEGORY)
+            dies.setToolTip("Shop die inventory (kept with the project, not part of Save below).")
+            lst.addItem(dies)
+            row = 0
+            for i in range(lst.count()):
+                if lst.item(i).data(Qt.ItemDataRole.UserRole) == select_key:
+                    row = i
+                    break
+            lst.setCurrentRow(row)
+        finally:
+            lst.blockSignals(False)
+        self._populate_equipment_list()
+
+    def _populate_equipment_list(self, select: int | None = None) -> None:
+        cat_key = self._equipment_current_category()
+        self.process_type_controls.setVisible(
+            cat_key not in (_LUBRICANTS_CATEGORY, _GASES_CATEGORY, _DIES_CATEGORY)
+        )
+        is_gas = cat_key == _GASES_CATEGORY
+        self.equipment_list_box.setTitle("Protective Gases" if is_gas else "Equipment")
+        self.equipment_name_edit.setPlaceholderText(
+            "New protective gas (e.g. Argon + 3% H₂)" if is_gas else "New equipment name (e.g. Drawbench #3, 30 t)"
+        )
+        if cat_key == _LUBRICANTS_CATEGORY:
+            self.equipment_stack.setCurrentIndex(1)
+            self._populate_lubricant_table(select)
+            return
+        if cat_key == _DIES_CATEGORY:
+            self.equipment_stack.setCurrentIndex(2)
+            QTimer.singleShot(0, self._refresh_die_inventory_schematic)
+            return
+        self.equipment_stack.setCurrentIndex(0)
+        names = self._equipment_catalog.get(cat_key, [])
+        details = self._equipment_detail_store(cat_key)
+        t = self.equipment_table
+        self._equipment_populating = True
+        try:
+            cols = self._apply_plant_table_columns(t, TABLE_GASES if is_gas else TABLE_EQUIPMENT)
+            t.setRowCount(len(names))
+            for i, n in enumerate(names):
+                d = details.get(n.lower(), {})
+                for c, (key, _lab) in enumerate(cols):
+                    t.setItem(i, c, QTableWidgetItem(n if key == "name" else d.get(key, "")))
+            t.resizeRowsToContents()
+        finally:
+            self._equipment_populating = False
+        if select is not None and 0 <= select < t.rowCount():
+            t.selectRow(select)
+
+    def _install_plant_table_header_menu(self, t: QTableWidget, table_fn) -> None:
+        hh = t.horizontalHeader()
+        hh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hh.customContextMenuRequested.connect(
+            lambda pos, tt=t, f=table_fn: self._on_plant_table_header_menu(tt, f(), tt.horizontalHeader().logicalIndexAt(pos), tt.horizontalHeader().mapToGlobal(pos))
+        )
+        hh.sectionDoubleClicked.connect(lambda c, tt=t, f=table_fn: self._rename_plant_table_column(tt, f(), c))
+        hh.setToolTip("Right-click to rename, add or remove columns; double-click to rename.")
+
+    def _plant_table_column_key(self, t: QTableWidget, table: str, col: int) -> str:
+        if table == TABLE_DIES:
+            if 0 <= col < _DIE_INV_COL_COUNT:
+                return _DIE_INV_BUILTIN_KEYS[col]
+            i = col - _DIE_INV_COL_COUNT
+            return self._die_custom_keys[i] if 0 <= i < len(self._die_custom_keys) else ""
+        cols = self._plant_columns(table)
+        return cols[col][0] if 0 <= col < len(cols) else ""
+
+    def _on_plant_table_header_menu(self, t: QTableWidget, table: str, col: int, global_pos) -> None:
+        from tubing_master.plant_equipment import is_required_column, removed_builtin_columns
+
+        cols = self._plant_columns(table)
+        key = self._plant_table_column_key(t, table, col)
+        label = dict(cols).get(key, "")
+        menu = QMenu(self)
+        if key:
+            menu.addAction(f"Rename “{label}”…", lambda: self._rename_plant_table_column(t, table, col))
+        menu.addAction("Add Column…", lambda: self._add_plant_table_column(table, after_key=key))
+        removed = removed_builtin_columns(table, cols)
+        if removed:
+            sub = menu.addMenu("Restore Column")
+            for k, lab in removed:
+                sub.addAction(lab, lambda kk=k: self._restore_plant_table_column(table, kk))
+        if key:
+            act = menu.addAction(f"Remove “{label}”", lambda: self._remove_plant_table_column(table, key))
+            if is_required_column(table, key):
+                act.setEnabled(False)
+                act.setText(f"Remove “{label}” (required by the program)")
+        menu.addSeparator()
+        menu.addAction("Reset Columns to Default…", lambda: self._reset_plant_table_columns(table))
+        menu.exec(global_pos)
+
+    def _rename_plant_table_column(self, t: QTableWidget, table: str, col: int) -> None:
+        cols = self._plant_columns(table)
+        key = self._plant_table_column_key(t, table, col)
+        if key not in dict(cols):
+            return
+        old = dict(cols)[key]
+        new, ok = QInputDialog.getText(self, "Rename column", "Column name:", text=old)
+        new = (new or "").strip()
+        if not ok or not new or new == old:
+            return
+        if any(lab.lower() == new.lower() for k, lab in cols if k != key):
+            QMessageBox.information(self, "Rename column", f"This table already has a column named “{new}”.")
+            return
+        self._commit_plant_table_columns(table, [(k, new if k == key else lab) for k, lab in cols])
+
+    def _add_plant_table_column(self, table: str, *, after_key: str = "") -> None:
+        from tubing_master.plant_equipment import new_custom_column_key
+
+        cols = self._plant_columns(table)
+        name, ok = QInputDialog.getText(self, "Add column", "New column name:")
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        if any(lab.lower() == name.lower() for _k, lab in cols):
+            QMessageBox.information(self, "Add column", f"This table already has a column named “{name}”.")
+            return
+        key = new_custom_column_key(name, [k for k, _lab in cols])
+        keys = [k for k, _lab in cols]
+        at = keys.index(after_key) + 1 if after_key in keys else len(cols)
+        self._commit_plant_table_columns(table, cols[:at] + [(key, name)] + cols[at:])
+
+    def _restore_plant_table_column(self, table: str, key: str) -> None:
+        from tubing_master.plant_equipment import DEFAULT_TABLE_COLUMNS
+
+        cols = self._plant_columns(table)
+        defaults = [k for k, _lab, _rem in DEFAULT_TABLE_COLUMNS[table]]
+        label = dict((k, lab) for k, lab, _rem in DEFAULT_TABLE_COLUMNS[table])[key]
+        before = defaults[: defaults.index(key)]
+        keys = [k for k, _lab in cols]
+        at = max((keys.index(k) + 1 for k in before if k in keys), default=0)
+        self._commit_plant_table_columns(table, cols[:at] + [(key, label)] + cols[at:])
+
+    def _remove_plant_table_column(self, table: str, key: str) -> None:
+        from tubing_master.plant_equipment import CUSTOM_COLUMN_PREFIX, is_required_column
+
+        if is_required_column(table, key):
+            return
+        cols = self._plant_columns(table)
+        label = dict(cols).get(key, key)
+        if table == TABLE_DIES and not key.startswith(CUSTOM_COLUMN_PREFIX):
+            note = "Its values are kept and come back with Restore Column."
+        elif table == TABLE_DIES:
+            note = "Its values are deleted from the die list (saved with the project)."
+        else:
+            note = "Its values are deleted when you click Save."
+        if (
+            QMessageBox.question(self, "Remove column", f"Remove the column “{label}”?\n\n{note}")
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self._drop_plant_column_values(table, [key])
+        self._commit_plant_table_columns(table, [(k, lab) for k, lab in cols if k != key])
+
+    def _reset_plant_table_columns(self, table: str) -> None:
+        from tubing_master.plant_equipment import CUSTOM_COLUMN_PREFIX, default_table_columns
+
+        if (
+            QMessageBox.question(
+                self,
+                "Reset columns",
+                "Restore this table's default column names and columns?\n\nValues of columns you added are deleted.",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        added = [k for k, _lab in self._plant_columns(table) if k.startswith(CUSTOM_COLUMN_PREFIX)]
+        self._drop_plant_column_values(table, added)
+        self._commit_plant_table_columns(table, default_table_columns(table))
+
+    def _drop_plant_column_values(self, table: str, keys: list[str]) -> None:
+        if not keys:
+            return
+        if table == TABLE_DIES:
+            t = self.die_inv_table
+            for r in range(t.rowCount()):
+                it = t.item(r, _DIE_INV_COL_NAME)
+                if it is not None:
+                    custom = dict(it.data(_DIE_CUSTOM_ROLE) or {})
+                    for k in keys:
+                        custom.pop(k, None)
+                    it.setData(_DIE_CUSTOM_ROLE, custom)
+            return
+        if table == TABLE_EQUIPMENT:
+            stores = list(self._equipment_details.values())
+        elif table == TABLE_LUBRICANTS:
+            stores = [self._lubricant_details]
+        else:
+            stores = [self._gas_details]
+        changed = False
+        for store in stores:
+            for name in list(store):
+                for k in keys:
+                    if store[name].pop(k, None) is not None:
+                        changed = True
+                if not store[name]:
+                    store.pop(name)
+        if changed:
+            self._set_equipment_dirty(True)
+
+    def _commit_plant_table_columns(self, table: str, cols: list[tuple[str, str]]) -> None:
+        from tubing_master.plant_equipment import save_table_columns
+
+        save_table_columns(table, cols)
+        self._table_columns.pop(table, None)
+        if table == TABLE_DIES:
+            self._apply_die_columns()
+            self._schedule_die_size_dropdown_refresh()
+            return
+        if table == TABLE_LUBRICANTS:
+            self._populate_lubricant_table()
+        else:
+            self._populate_equipment_list()
+        self.table.blockSignals(True)
+        try:
+            self._refresh_schedule_equipment_combos()
+            self._refresh_schedule_lubricant_combos()
+            self._refresh_schedule_gas_combos()
+        finally:
+            self.table.blockSignals(False)
+
+    def _apply_die_columns(self) -> None:
+        """Die table headers from the plant layout: renamed labels, removed columns hidden, added columns at the end."""
+        from tubing_master.plant_equipment import CUSTOM_COLUMN_PREFIX
+
+        t = self.die_inv_table
+        cols = self._plant_columns(TABLE_DIES)
+        labels = dict(cols)
+        old_keys = list(self._die_custom_keys)
+        # Keep what was typed in added columns before rebuilding them.
+        for r in range(t.rowCount()):
+            name_it = t.item(r, _DIE_INV_COL_NAME)
+            if name_it is None:
+                continue
+            custom = dict(name_it.data(_DIE_CUSTOM_ROLE) or {})
+            for i, key in enumerate(old_keys):
+                if key not in labels:
+                    custom.pop(key, None)
+                    continue
+                it = t.item(r, _DIE_INV_COL_COUNT + i)
+                val = (it.text() if it is not None else "").strip()
+                if val:
+                    custom[key] = val
+                else:
+                    custom.pop(key, None)
+            name_it.setData(_DIE_CUSTOM_ROLE, custom)
+        new_keys = [k for k, _lab in cols if k.startswith(CUSTOM_COLUMN_PREFIX)]
+        was_blocked = t.blockSignals(True)
+        try:
+            t.setColumnCount(_DIE_INV_COL_COUNT + len(new_keys))
+            self._die_custom_keys = new_keys
+            from tubing_master.plant_equipment import default_table_columns
+
+            defaults = dict(default_table_columns(TABLE_DIES))
+            t.setHorizontalHeaderLabels(
+                [labels.get(k, defaults[k]) for k in _DIE_INV_BUILTIN_KEYS] + [labels[k] for k in new_keys]
+            )
+            for i, key in enumerate(_DIE_INV_BUILTIN_KEYS):
+                t.setColumnHidden(i, key not in labels)
+            hh = t.horizontalHeader()
+            for i, key in enumerate(new_keys):
+                c = _DIE_INV_COL_COUNT + i
+                t.setColumnHidden(c, False)
+                hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+                t.setColumnWidth(c, 140)
+                for r in range(t.rowCount()):
+                    name_it = t.item(r, _DIE_INV_COL_NAME)
+                    custom = dict((name_it.data(_DIE_CUSTOM_ROLE) if name_it is not None else None) or {})
+                    t.setItem(r, c, self._centered_table_item(custom.get(key, "")))
+        finally:
+            t.blockSignals(was_blocked)
+
+    def _equipment_detail_store(self, cat: str) -> dict[str, dict[str, str]]:
+        """Details per name (lower-case) for an equipment category or the protective gases."""
+        if cat == _GASES_CATEGORY:
+            return self._gas_details
+        return self._equipment_details.setdefault(cat, {})
+
+    def _equipment_type_label_taken(self, label: str, *, except_key: str = "") -> bool:
+        from tubing_master.plant_equipment import EQUIPMENT_CATEGORIES
+        from tubing_master.ui.add_process_dialog import PROCESS_KIND_LABELS
+
+        needle = label.strip().lower()
+        names = [lab for _k, lab in EQUIPMENT_CATEGORIES] + list(PROCESS_KIND_LABELS.values())
+        names += [lab for k, lab in self._equipment_custom_types if k != except_key]
+        return any(n.lower() == needle for n in names)
+
+    def _on_process_type_add(self) -> None:
+        from tubing_master.plant_equipment import custom_process_key_for_label
+
+        label = self.process_type_name_edit.text().strip()
+        if not label:
+            return
+        if self._equipment_type_label_taken(label):
+            QMessageBox.information(self, "Equipments & Consumables", f"A process type named “{label}” already exists.")
+            return
+        key = custom_process_key_for_label(label, list(self._equipment_catalog) + [k for k, _ in self._equipment_custom_types])
+        self._equipment_custom_types.append((key, label))
+        self._equipment_catalog[key] = []
+        self.process_type_name_edit.clear()
+        self._rebuild_equipment_category_list(key)
+        self._set_equipment_dirty(True)
+
+    def _on_process_type_delete(self) -> None:
+        key = self._equipment_current_category()
+        if not key.startswith("custom_"):
+            QMessageBox.information(
+                self,
+                "Equipments & Consumables",
+                "Built-in process types and Lubricants can't be deleted. Only plant-defined types can be removed.",
+            )
+            return
+        label = dict(self._equipment_custom_types).get(key, key)
+        if (
+            QMessageBox.question(
+                self,
+                "Delete process type",
+                f"Delete the process type “{label}” and its equipment list?\n\n"
+                "Pass Schedule lines that already use it keep their name.",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self._equipment_custom_types = [(k, lab) for k, lab in self._equipment_custom_types if k != key]
+        self._equipment_catalog.pop(key, None)
+        self._equipment_details.pop(key, None)
+        self._rebuild_equipment_category_list()
+        self._set_equipment_dirty(True)
+
+    def _on_process_type_renamed(self, item: QListWidgetItem) -> None:
+        key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not key.startswith("custom_"):
+            return
+        new = item.text().strip()
+        old = dict(self._equipment_custom_types).get(key, "")
+        if new == old:
+            return
+        if not new or self._equipment_type_label_taken(new, except_key=key):
+            QTimer.singleShot(0, lambda: self._rebuild_equipment_category_list(key))
+            return
+        self._equipment_custom_types = [(k, new if k == key else lab) for k, lab in self._equipment_custom_types]
+        self._set_equipment_dirty(True)
+
+    def _on_equipment_add(self) -> None:
+        cat = self._equipment_current_category()
+        name = self.equipment_name_edit.text().strip()
+        if not cat or not name:
+            return
+        names = list(self._equipment_catalog.get(cat, []))
+        if any(n.lower() == name.lower() for n in names):
+            QMessageBox.information(self, "Equipments & Consumables", f"“{name}” is already in this list.")
+            return
+        if cat == "reducer" and "drawbench" in name.lower().replace(" ", ""):
+            QMessageBox.warning(self, "Equipments & Consumables", "A drawbench cannot be used as reducer equipment.")
+            return
+        names.append(name)
+        self._equipment_catalog[cat] = names
+        self.equipment_name_edit.clear()
+        self._populate_equipment_list(select=len(names) - 1)
+        self._set_equipment_dirty(True)
+
+    def _on_equipment_remove(self) -> None:
+        cat = self._equipment_current_category()
+        row = self.equipment_table.currentRow()
+        names = list(self._equipment_catalog.get(cat, []))
+        if not (0 <= row < len(names)):
+            return
+        self._equipment_detail_store(cat).pop(names[row].lower(), None)
+        del names[row]
+        self._equipment_catalog[cat] = names
+        self._populate_equipment_list(select=min(row, len(names) - 1))
+        self._set_equipment_dirty(True)
+
+    def _on_equipment_move(self, delta: int) -> None:
+        cat = self._equipment_current_category()
+        row = self.equipment_table.currentRow()
+        names = list(self._equipment_catalog.get(cat, []))
+        dest = row + delta
+        if not (0 <= row < len(names)) or not (0 <= dest < len(names)):
+            return
+        names[row], names[dest] = names[dest], names[row]
+        self._equipment_catalog[cat] = names
+        self._populate_equipment_list(select=dest)
+        self._set_equipment_dirty(True)
+
+    def _on_equipment_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._equipment_populating:
+            return
+        cat = self._equipment_current_category()
+        row = item.row()
+        names = list(self._equipment_catalog.get(cat, []))
+        if not (0 <= row < len(names)):
+            return
+        new = item.text().strip()
+        cols = self._plant_columns(TABLE_GASES if cat == _GASES_CATEGORY else TABLE_EQUIPMENT)
+        key = cols[item.column()][0] if 0 <= item.column() < len(cols) else ""
+        if key != "name":
+            store = self._equipment_detail_store(cat)
+            if key and self._set_detail_value(store, names[row], key, new):
+                self._set_equipment_dirty(True)
+            return
+        if new == names[row]:
+            return
+        if not new or any(i != row and n.lower() == new.lower() for i, n in enumerate(names)):
+            QTimer.singleShot(0, lambda: self._populate_equipment_list(select=row))
+            return
+        store = self._equipment_detail_store(cat)
+        if names[row].lower() in store:
+            store[new.lower()] = store.pop(names[row].lower())
+        names[row] = new
+        self._equipment_catalog[cat] = names
+        self._set_equipment_dirty(True)
+
+    def _on_equipment_reset(self) -> None:
+        from tubing_master.plant_equipment import (
+            builtin_equipment_presets,
+            builtin_lubricants,
+            builtin_protective_gases,
+        )
+
+        if (
+            QMessageBox.question(
+                self,
+                "Restore Defaults",
+                "Load the built-in equipment presets, default lubricants and protective gases, and remove plant-defined "
+                "process types?\n\n"
+                "Nothing is written until you click Save.",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self._equipment_catalog = builtin_equipment_presets()
+        self._equipment_catalog[_GASES_CATEGORY] = builtin_protective_gases()
+        self._equipment_custom_types = []
+        self._lubricants = builtin_lubricants()
+        self._equipment_details = {}
+        self._lubricant_details = {}
+        self._gas_details = {}
+        self._rebuild_equipment_category_list(self._equipment_current_category())
+        self._set_equipment_dirty(True)
+
+    def _save_equipment_catalog(self, *, quiet: bool = False) -> None:
+        from tubing_master.plant_equipment import save_managed_equipment
+
+        save_managed_equipment(
+            self._equipment_catalog,
+            self._equipment_custom_types,
+            self._lubricants,
+            [g for g in self._equipment_catalog.get(_GASES_CATEGORY, []) if g.strip() != "—"],
+            equipment_details=self._equipment_details,
+            lubricant_details=self._lubricant_details,
+            gas_details=self._gas_details,
+        )
+        self._reload_equipment_catalog()
+        # Renamed plant-defined types show their new name on existing schedule lines.
+        self.table.blockSignals(True)
+        try:
+            self._restore_pass_table_vertical_labels_from_cells()
+            self._refresh_schedule_equipment_combos()
+            self._refresh_schedule_lubricant_combos()
+            self._refresh_schedule_gas_combos()
+        finally:
+            self.table.blockSignals(False)
+        self._refresh_schedule_visuals()
+        if not quiet:
+            QMessageBox.information(
+                self, "Equipments & Consumables", "Process types, equipment, lubricants and protective gases saved."
+            )
+
+    def _maybe_prompt_unsaved_equipment(self) -> None:
+        if not getattr(self, "_equipment_dirty", False):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            "Save the changes to process types, equipment, lubricants and protective gases?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Save:
+            self._save_equipment_catalog(quiet=True)
+        else:
+            self._reload_equipment_catalog()
+
     def _on_main_tab_changed(self, index: int) -> None:
+        prev = getattr(self, "_last_main_tab_index", index)
+        self._last_main_tab_index = index
+        if prev == _TAB_INDEX_EQUIPMENTS and index != _TAB_INDEX_EQUIPMENTS:
+            self._maybe_prompt_unsaved_equipment()
+        if index == _TAB_INDEX_EQUIPMENTS and not self._equipment_dirty:
+            self._reload_equipment_catalog()
         if index == _TAB_INDEX_OPTIMIZATION:
             self._scale_pass_schedule_strip_with_tabs_height()
             if self.opt_apply_schedule_btn.isEnabled():
@@ -6374,7 +8045,6 @@ class TubingMaster(QMainWindow):
     def _run_analytical(self) -> None:
         self._commit_tubing_project_diameter_edits()
         self._commit_pass_schedule_area_reduction_edits()
-        self._commit_pass_schedule_semi_die_angle_edits()
         self._commit_pass_schedule_mandrel_plug_edits()
         backend = self._simulation_backend_kind()
         require_target = backend != "manual"

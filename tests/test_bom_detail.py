@@ -61,11 +61,37 @@ def test_quotation_pass_charges_include_full_schedule():
     assert kinds.count("process") >= 3  # incoming + annealing + sandblasting
     steps = [ln.get("step") for ln in lines]
     assert "Incoming" in steps
-    assert "Annealing" in steps
-    assert "Sandblasting" in steps
+    assert "Long Mandrel 1" in steps
+    assert "Annealing 2" in steps
+    assert "Long Mandrel 3" in steps
+    assert "Sandblasting 4" in steps
     anneal = next(ln for ln in lines if ln.get("kind") == "annealing")
     assert "Batch furnace" in anneal["dies"]
     assert "1050" in anneal["description"]
+
+
+def test_per_pass_drawing_subtype_controls_step_and_mandrel_tool():
+    proj = {
+        "in_od_mm": 12.0,
+        "in_id_mm": 10.0,
+        "drawing_method": "Sink drawing (rodless drawing)",
+        "pass_schedule": {
+            "incoming_process": {"kind": "reducer"},
+            "passes": [
+                {"kind": "floating_plug_drawing", "r": 0.12, "alpha_deg": 12.0, "mu": 0.06},
+                {"kind": "annealing", "r": 0.0, "temperature": "950", "time": "30"},
+                {"kind": "sink_drawing", "r": 0.10, "alpha_deg": 12.0, "mu": 0.06},
+            ],
+        },
+    }
+    rows = compute_pass_die_rows(proj)
+    steps = [r["step"] for r in rows]
+    assert "Floating Plug 1" in steps
+    assert "Annealing 2" in steps
+    assert "Sink 3" in steps
+    tools = [r for r in rows if r["row_kind"] == "tool"]
+    assert len(tools) == 1
+    assert tools[0]["step"] == "Floating Plug 1"
 
 
 def test_quotation_merge_preserves_process_unit_cost():
