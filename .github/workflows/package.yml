@@ -9,6 +9,7 @@ on:
 jobs:
   build-macos:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -85,7 +86,12 @@ jobs:
   release:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Publish whatever built: a macOS runner shortage must not block the Windows release.
+    # Re-running failed jobs later re-publishes and adds the missing macOS files.
+    if: >-
+      ${{ always()
+      && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     permissions:
       contents: write
     steps:
