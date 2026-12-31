@@ -131,7 +131,7 @@ from tubing_master.optimization import (
     optimize_multi_pass_schedule,
     recommended_pass_count,
 )
-from tubing_master.bom_detail import compute_pass_die_rows, merge_detail_into_pass_bom_payload
+from tubing_master.bom_detail import compute_pass_die_rows, merge_detail_into_pass_bom_payload, process_bom_detail_rows
 from tubing_master.plant_equipment import TABLE_DIES, TABLE_EQUIPMENT, TABLE_GASES, TABLE_LUBRICANTS
 from tubing_master.die_inventory import (
     DEFAULT_BEARING_LENGTH_MM,
@@ -539,7 +539,7 @@ class TubingMaster(QMainWindow):
         self.in_id_mm.setValue(self.in_od_mm.value())
         self.out_id_mm.setValue(self.out_od_mm.value())
 
-        method_box = QGroupBox("Prefered Area of Reduction")
+        method_box = QGroupBox("Preferences")
         method_form = QFormLayout(method_box)
         self.preferred_area_reduction_spin = QDoubleSpinBox()
         self.preferred_area_reduction_spin.setRange(1.0, 40.0)
@@ -550,11 +550,23 @@ class TubingMaster(QMainWindow):
         self.preferred_area_reduction_spin.setKeyboardTracking(False)
         self.preferred_area_reduction_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
         self.preferred_area_reduction_spin.setToolTip(
-            "Preferred annulus area reduction per pass. Scroll or use the arrows to change it; "
-            "it sets the suggested pass count and the area reduction of every drawing / reducer pass. "
+            "Starting annulus area reduction for each drawing / reducer pass. "
+            "It also sets the suggested pass count. "
             "Process types (Sink, Floating Plug, Reducer, …) are chosen per row on the Pass Schedule tab."
         )
         method_form.addRow("Area Reduction Per Pass", self.preferred_area_reduction_spin)
+        self.preferred_annealing_temp_spin = QSpinBox()
+        self.preferred_annealing_temp_spin.setRange(50, 1300)
+        self.preferred_annealing_temp_spin.setSingleStep(5)
+        self.preferred_annealing_temp_spin.setSuffix(" °C")
+        self.preferred_annealing_temp_spin.setValue(650)
+        self.preferred_annealing_temp_spin.setKeyboardTracking(False)
+        self.preferred_annealing_temp_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+        self.preferred_annealing_temp_spin.setToolTip(
+            "Starting annealing temperature for new Annealing lines on the Pass Schedule. "
+            "Changing it updates Annealing lines that still use the previous starting temperature."
+        )
+        method_form.addRow("Annealing Temperature", self.preferred_annealing_temp_spin)
         # Project-level drawing method is derived from the first drawing pass on the Pass Schedule
         # (kept for Fit OD/ID targeting, FEA tooling, file names, and saved projects).
         self.drawing_method_combo = QComboBox(self)
@@ -565,8 +577,6 @@ class TubingMaster(QMainWindow):
                 "Floating plug drawing",
                 "Long mandrel drawing",
                 "Fixed plug drawing",
-                "Short mandrel drawing",
-                "Tethered plug drawing",
             ]
         )
         self.drawing_method_combo.setToolTip(
@@ -593,6 +603,12 @@ class TubingMaster(QMainWindow):
         material_form.addRow("", self.material_properties_btn)
         self.material_combo.installEventFilter(self)
         self._material_combo_prev_index = 0
+        self.preferred_annealing_temp_spin.blockSignals(True)
+        self.preferred_annealing_temp_spin.setValue(
+            suggested_interpass_ht_temperature_c(self.material_combo.currentText())
+        )
+        self.preferred_annealing_temp_spin.blockSignals(False)
+        self._preferred_annealing_temp_anchor = int(self.preferred_annealing_temp_spin.value())
 
         for box in (in_box, out_box, method_box, material_box):
             box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -692,6 +708,7 @@ class TubingMaster(QMainWindow):
         self.material_combo.currentIndexChanged.connect(self._on_material_combo_changed)
         self.drawing_method_combo.currentIndexChanged.connect(self._on_material_or_drawing_changed)
         self.preferred_area_reduction_spin.valueChanged.connect(self._on_preferred_area_reduction_changed)
+        self.preferred_annealing_temp_spin.valueChanged.connect(self._on_preferred_annealing_temp_changed)
         self._update_material_combo_tooltip()
         self._update_geometry_hints()
         self._update_project_history_panel()
@@ -1941,6 +1958,13 @@ class TubingMaster(QMainWindow):
             return 0.10
         return float(max(0.001, min(0.9999, spin.value() / 100.0)))
 
+    def _preferred_annealing_temperature_c(self) -> int:
+        spin = getattr(self, "preferred_annealing_temp_spin", None)
+        if spin is None:
+            mat = self.material_combo.currentText() if getattr(self, "material_combo", None) is not None else ""
+            return int(suggested_interpass_ht_temperature_c(mat))
+        return int(spin.value())
+
     def _active_drawing_kind_at_or_before(self, row: int) -> str:
         """Process type (drawing method or Reducer) carried from the nearest preceding pass row."""
         for r in range(row - 1, _PASS_SCHEDULE_INCOMING_ROW, -1):
@@ -1962,6 +1986,10 @@ class TubingMaster(QMainWindow):
                 break
         if first is None:
             return
+        # Methods no longer offered still drive the hidden project method via the nearest remaining one.
+        first = {"short_mandrel_drawing": "long_mandrel_drawing", "tethered_plug_drawing": "fixed_plug_drawing"}.get(
+            first, first
+        )
         for i in range(combo.count()):
             if drawing_kind_from_method(combo.itemText(i)) == first:
                 if combo.currentIndex() != i:
@@ -2101,7 +2129,7 @@ class TubingMaster(QMainWindow):
         self._clear_pass_schedule_ht_widgets(row)
 
         mat = self.material_combo.currentText()
-        def_temp = suggested_interpass_ht_temperature_c(mat)
+        def_temp = self._preferred_annealing_temperature_c()
         def_time = suggested_interpass_hold_time_min(mat)
         temp_val = self._parse_schedule_saved_int(src.get("temperature"), def_temp)
         time_val = self._parse_schedule_saved_int(src.get("time"), def_time)
@@ -2119,7 +2147,7 @@ class TubingMaster(QMainWindow):
         sb_t.setKeyboardTracking(False)
         sb_t.setValue(temp_val)
         sb_t.setToolTip(
-            f"Process temperature (°C); default {def_temp} °C for {mat}. "
+            f"Process temperature (°C); starting value {def_temp} °C from Preferences. "
             "Type a value or use the spin buttons; a change here carries to later lines until a line you changed yourself."
         )
         self._style_pass_schedule_spinbox(sb_t)
@@ -2990,7 +3018,7 @@ class TubingMaster(QMainWindow):
         n_draw = max(1, min(OPT_SCHEDULE_MAX_PASSES, int(n_draw)))
         self._schedule_edits_locked = False
         mat = self.material_combo.currentText()
-        def_temp = str(suggested_interpass_ht_temperature_c(mat))
+        def_temp = str(self._preferred_annealing_temperature_c())
         def_time = str(suggested_interpass_hold_time_min(mat))
         draw_kind = self._default_drawing_process_kind()
         self._last_project_drawing_kind = draw_kind
@@ -3026,7 +3054,7 @@ class TubingMaster(QMainWindow):
             return
         self._schedule_edits_locked = False
         mat = self.material_combo.currentText()
-        def_temp = str(suggested_interpass_ht_temperature_c(mat))
+        def_temp = str(self._preferred_annealing_temperature_c())
         def_time = str(suggested_interpass_hold_time_min(mat))
         draw_kind = self._default_drawing_process_kind()
         self._last_project_drawing_kind = draw_kind
@@ -3214,7 +3242,7 @@ class TubingMaster(QMainWindow):
         self._clear_pass_schedule_ht_widgets_on(table, row)
 
         mat = self.material_combo.currentText()
-        def_temp = suggested_interpass_ht_temperature_c(mat)
+        def_temp = self._preferred_annealing_temperature_c()
         def_time = suggested_interpass_hold_time_min(mat)
         temp_val = self._parse_schedule_saved_int(src.get("temperature"), def_temp)
         time_val = self._parse_schedule_saved_int(src.get("time"), def_time)
@@ -3672,7 +3700,7 @@ class TubingMaster(QMainWindow):
         spec, ok = run_add_process_dialog(
             self,
             default_kind=str(default_kind),
-            default_temp_c=suggested_interpass_ht_temperature_c(mat),
+            default_temp_c=self._preferred_annealing_temperature_c(),
             default_time_min=suggested_interpass_hold_time_min(mat),
             title="Edit process",
             initial=current,
@@ -3711,7 +3739,7 @@ class TubingMaster(QMainWindow):
         spec, ok = run_add_process_dialog(
             self,
             default_kind="annealing",
-            default_temp_c=suggested_interpass_ht_temperature_c(mat),
+            default_temp_c=self._preferred_annealing_temperature_c(),
             default_time_min=suggested_interpass_hold_time_min(mat),
             title="Add process",
             default_drawing_method=method,
@@ -4073,7 +4101,7 @@ class TubingMaster(QMainWindow):
         pass_sched = proj.get("pass_schedule") or {}
 
         try:
-            die_rows = compute_pass_die_rows(proj)
+            die_rows = process_bom_detail_rows(proj)
             pass_bom = merge_detail_into_pass_bom_payload(proj, die_rows)
         except Exception as exc:
             QMessageBox.warning(self, "Save As New", f"Could not build pass BOM:\n{exc}")
@@ -4127,7 +4155,7 @@ class TubingMaster(QMainWindow):
         quotation: Optional[Dict[str, Any]] = dict(quot_raw) if quot_raw else None
         pass_bom: Dict[str, Any] | None
         try:
-            rows = compute_pass_die_rows(proj)
+            rows = process_bom_detail_rows(proj)
             pass_bom = merge_detail_into_pass_bom_payload(proj, rows)
         except Exception:
             pass_bom = None
@@ -4389,6 +4417,16 @@ class TubingMaster(QMainWindow):
             self.preferred_area_reduction_spin.blockSignals(True)
             self.preferred_area_reduction_spin.setValue(pref_pct)
             self.preferred_area_reduction_spin.blockSignals(False)
+            try:
+                pref_temp = int(proj.get("preferred_annealing_temperature_c", 0) or 0)
+            except (TypeError, ValueError):
+                pref_temp = 0
+            if pref_temp < 50 or pref_temp > 1300:
+                pref_temp = suggested_interpass_ht_temperature_c(self.material_combo.currentText())
+            self.preferred_annealing_temp_spin.blockSignals(True)
+            self.preferred_annealing_temp_spin.setValue(pref_temp)
+            self.preferred_annealing_temp_spin.blockSignals(False)
+            self._preferred_annealing_temp_anchor = pref_temp
             if sch:
                 self._set_backend_from_schedule_dict(sch)
 
@@ -4668,7 +4706,7 @@ class TubingMaster(QMainWindow):
         self._update_geometry_hints()
 
     def _retarget_pass_schedule_ht_suggestions_from_material_change(self) -> None:
-        """When material changes, update temp/time spins that still match the previous material's defaults."""
+        """When material changes, follow the new suggestion if Annealing Temperature was still the old one."""
         old_mat = getattr(self, "_ht_suggestion_anchor_material", None)
         new_mat = self.material_combo.currentText()
         if old_mat is None:
@@ -4678,11 +4716,20 @@ class TubingMaster(QMainWindow):
         new_t = suggested_interpass_ht_temperature_c(new_mat)
         old_tm = suggested_interpass_hold_time_min(old_mat)
         new_tm = suggested_interpass_hold_time_min(new_mat)
+        pref = self._preferred_annealing_temperature_c()
+        if pref == old_t and new_t != old_t:
+            self.preferred_annealing_temp_spin.blockSignals(True)
+            self.preferred_annealing_temp_spin.setValue(new_t)
+            self.preferred_annealing_temp_spin.blockSignals(False)
+            self._preferred_annealing_temp_anchor = new_t
+            pref_old, pref_new = old_t, new_t
+        else:
+            pref_old = pref_new = pref
         for row in range(self.table.rowCount()):
             wt = self.table.cellWidget(row, _COL_PS_TEMPERATURE)
-            if isinstance(wt, QSpinBox) and wt.value() == old_t:
+            if isinstance(wt, QSpinBox) and wt.value() == pref_old:
                 wt.blockSignals(True)
-                wt.setValue(new_t)
+                wt.setValue(pref_new)
                 wt.blockSignals(False)
             wm = self.table.cellWidget(row, _COL_PS_TIME)
             if isinstance(wm, QSpinBox) and wm.value() == old_tm:
@@ -5547,6 +5594,26 @@ class TubingMaster(QMainWindow):
             self._refresh_schedule_visuals()
         else:
             self._resize_pass_table_from_geometry_suggestion(silent=True)
+        self._update_project_history_panel()
+
+    def _on_preferred_annealing_temp_changed(self, *_args: Any) -> None:
+        """Update Annealing lines that still use the previous starting temperature."""
+        new_t = self._preferred_annealing_temperature_c()
+        old_t = int(getattr(self, "_preferred_annealing_temp_anchor", new_t) or new_t)
+        self._preferred_annealing_temp_anchor = new_t
+        if old_t == new_t:
+            return
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                wt = self.table.cellWidget(row, _COL_PS_TEMPERATURE)
+                if isinstance(wt, QSpinBox) and wt.value() == old_t:
+                    wt.blockSignals(True)
+                    wt.setValue(new_t)
+                    wt.blockSignals(False)
+        finally:
+            self.table.blockSignals(False)
+        self._refresh_schedule_visuals()
         self._update_project_history_panel()
 
     def _save_pass_schedule_edits(self) -> None:
@@ -6582,7 +6649,7 @@ class TubingMaster(QMainWindow):
         self._refresh_die_bom(silent=False)
 
     def _refresh_die_bom(self, silent: bool = True) -> None:
-        """Fill Process BOM from the full Pass schedule (drawing + auxiliary + Incoming)."""
+        """Fill Process BOM from the Pass schedule (drawing + auxiliary + Incoming), without annealing."""
         self._commit_tubing_project_diameter_edits()
         self._commit_pass_schedule_mandrel_plug_edits()
         self.bom_table.clearContents()
@@ -6615,7 +6682,8 @@ class TubingMaster(QMainWindow):
 
         self.bom_table.setRowCount(n_sched)
         n_aux = 0
-        for bom_row, sch_row in enumerate(range(n_sched)):
+        bom_row = 0
+        for sch_row in range(n_sched):
             is_incoming = self._is_pass_schedule_incoming_row(sch_row)
             is_draw = (not is_incoming) and self._pass_schedule_row_is_draw_pass(sch_row)
             if is_incoming:
@@ -6624,7 +6692,7 @@ class TubingMaster(QMainWindow):
                     kind = "reducer"
             else:
                 kind = self._pass_schedule_row_kind(sch_row)
-            if is_auxiliary_process_kind(kind) and not is_incoming:
+            if is_auxiliary_process_kind(kind) and not is_incoming and kind != "annealing":
                 n_aux += 1
 
             if geo_ok and is_draw and ods_mm and draw_i + 1 < len(ods_mm):
@@ -6688,6 +6756,10 @@ class TubingMaster(QMainWindow):
             equipment = self._schedule_row_equipment_text(sch_row)
             notes = self._bom_notes_for_schedule_row(sch_row, kind=kind)
 
+            # Annealing stays on the Pass schedule; Process BOM lists tooling and other steps.
+            if kind == "annealing":
+                continue
+
             self.bom_table.setItem(bom_row, 0, self._centered_table_item(step))
             self.bom_table.setItem(bom_row, 1, self._centered_table_item(process_label))
             self.bom_table.setItem(bom_row, 2, self._centered_table_item(od_b_s))
@@ -6700,18 +6772,21 @@ class TubingMaster(QMainWindow):
             self.bom_table.setItem(bom_row, 9, self._centered_table_item(mandrel))
             self.bom_table.setItem(bom_row, 10, self._centered_table_item(equipment))
             self.bom_table.setItem(bom_row, 11, self._centered_table_item(notes))
+            bom_row += 1
 
+        self.bom_table.setRowCount(bom_row)
+        n_sched = bom_row
         self.bom_table.resizeColumnToContents(_BOM_COL_LUBRICANT)
         self.bom_table.resizeColumnToContents(1)
         self.bom_table.resizeColumnToContents(10)
 
-        bits = [f"{n_sched} schedule step(s)"]
+        bits = [f"{n_sched} line(s)"]
         if n_draws:
             bits.append(f"{n_draws} drawing")
         if n_aux:
             bits.append(f"{n_aux} auxiliary")
         hint = (
-            f"{', '.join(bits)}. Process BOM mirrors the Pass schedule "
+            f"{', '.join(bits)}. Process BOM follows the Pass schedule without annealing "
             f"(drawing die lines use analytical OD/ID; auxiliary steps keep tube size)."
         )
         if err:
@@ -6769,6 +6844,7 @@ class TubingMaster(QMainWindow):
             "material": self.material_combo.currentText(),
             "drawing_method": self.drawing_method_combo.currentText(),
             "preferred_area_reduction_pct": float(self.preferred_area_reduction_spin.value()),
+            "preferred_annealing_temperature_c": int(self.preferred_annealing_temp_spin.value()),
             "pass_schedule": {
                 "simulation_backend": self._simulation_backend_kind(),
                 "incoming_process": self._pass_schedule_incoming_process_dict(),
@@ -6812,8 +6888,9 @@ class TubingMaster(QMainWindow):
         root.addWidget(title)
         hint = QLabel(
             "Maintain the process types and the equipment your plant has for each. Built-in types "
-            "(drawing methods, Reducer, Annealing, Straightening, Sandblasting, Cutting, Cleaning) are fixed; add your own "
-            "types such as Pickling or Cutting — they appear in Edit / Insert Process on the Pass Schedule "
+            "(Reducer, Annealing, Straightening, Sandblasting, Cutting, Cleaning) stay in the list. Double-click a drawing "
+            "method name to rename it for your plant; the drawing itself stays the same. Add your own "
+            "types such as Pickling — they appear in Edit / Insert Process on the Pass Schedule "
             "and never change tube size. Lubricants lists the lubricants in stock with their friction μ — they "
             "appear in the Lubricant column of the Pass Schedule. Double-click a name or value to edit it. "
             "Right-click any column header to rename, add or remove columns. Click Save to keep your changes."
@@ -6904,6 +6981,7 @@ class TubingMaster(QMainWindow):
         self._lubricant_details: dict[str, dict[str, str]] = {}
         self._gas_details: dict[str, dict[str, str]] = {}
         self._equipment_custom_types: list[tuple[str, str]] = []
+        self._drawing_method_names: dict[str, str] = {}
         self._lubricants: list[tuple[str, float]] = []
         self._equipment_dirty = False
         self._equipment_populating = False
@@ -7094,6 +7172,13 @@ class TubingMaster(QMainWindow):
         it = self.equipment_category_list.currentItem()
         return str(it.data(Qt.ItemDataRole.UserRole)) if it is not None else ""
 
+    def _equipment_catalog_category(self, cat: str | None = None) -> str:
+        """Drawing methods share one equipment list."""
+        from tubing_master.plant_equipment import DRAWING_METHOD_KINDS
+
+        key = self._equipment_current_category() if cat is None else cat
+        return "drawing" if key in DRAWING_METHOD_KINDS else key
+
     def _set_equipment_dirty(self, dirty: bool) -> None:
         self._equipment_dirty = bool(dirty)
         self.equipment_status_label.setText("Unsaved changes — click Save to keep them." if dirty else "")
@@ -7102,6 +7187,7 @@ class TubingMaster(QMainWindow):
     def _reload_equipment_catalog(self) -> None:
         from tubing_master.plant_equipment import (
             custom_process_types,
+            load_drawing_method_names,
             load_equipment_details,
             load_gas_details,
             load_lubricant_details,
@@ -7113,6 +7199,7 @@ class TubingMaster(QMainWindow):
         self._equipment_catalog = load_managed_equipment()
         self._equipment_catalog[_GASES_CATEGORY] = load_protective_gases()
         self._equipment_custom_types = custom_process_types()
+        self._drawing_method_names = load_drawing_method_names()
         self._lubricants = load_lubricants()
         self._equipment_details = load_equipment_details()
         self._lubricant_details = load_lubricant_details()
@@ -7123,13 +7210,29 @@ class TubingMaster(QMainWindow):
         self._set_equipment_dirty(False)
 
     def _rebuild_equipment_category_list(self, select_key: str = "") -> None:
-        from tubing_master.plant_equipment import EQUIPMENT_CATEGORIES
+        from tubing_master.plant_equipment import (
+            DEFAULT_DRAWING_METHOD_LABELS,
+            DRAWING_METHOD_KINDS,
+            EQUIPMENT_CATEGORIES,
+        )
 
         lst = self.equipment_category_list
         lst.blockSignals(True)
         try:
             lst.clear()
             for cat, label in list(EQUIPMENT_CATEGORIES) + list(self._equipment_custom_types):
+                if cat == "drawing":
+                    for kind in DRAWING_METHOD_KINDS:
+                        name = self._drawing_method_names.get(kind) or DEFAULT_DRAWING_METHOD_LABELS[kind]
+                        it = QListWidgetItem(name)
+                        it.setData(Qt.ItemDataRole.UserRole, kind)
+                        it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+                        it.setToolTip(
+                            "Drawing method (double-click to rename). "
+                            "Equipment is shared by all drawing methods."
+                        )
+                        lst.addItem(it)
+                    continue
                 it = QListWidgetItem(label)
                 it.setData(Qt.ItemDataRole.UserRole, cat)
                 if cat.startswith("custom_"):
@@ -7166,7 +7269,13 @@ class TubingMaster(QMainWindow):
             cat_key not in (_LUBRICANTS_CATEGORY, _GASES_CATEGORY, _DIES_CATEGORY)
         )
         is_gas = cat_key == _GASES_CATEGORY
-        self.equipment_list_box.setTitle("Protective Gases" if is_gas else "Equipment")
+        from tubing_master.plant_equipment import DRAWING_METHOD_KINDS
+
+        if cat_key in DRAWING_METHOD_KINDS:
+            self.equipment_list_box.setTitle("Equipment (shared by all drawing methods)")
+        else:
+            self.equipment_list_box.setTitle("Protective Gases" if is_gas else "Equipment")
+        cat_key = self._equipment_catalog_category(cat_key) if not is_gas else cat_key
         self.equipment_name_edit.setPlaceholderText(
             "New protective gas (e.g. Argon + 3% H₂)" if is_gas else "New equipment name (e.g. Drawbench #3, 30 t)"
         )
@@ -7423,14 +7532,25 @@ class TubingMaster(QMainWindow):
         """Details per name (lower-case) for an equipment category or the protective gases."""
         if cat == _GASES_CATEGORY:
             return self._gas_details
-        return self._equipment_details.setdefault(cat, {})
+        return self._equipment_details.setdefault(self._equipment_catalog_category(cat), {})
 
     def _equipment_type_label_taken(self, label: str, *, except_key: str = "") -> bool:
-        from tubing_master.plant_equipment import EQUIPMENT_CATEGORIES
+        from tubing_master.plant_equipment import (
+            DEFAULT_DRAWING_METHOD_LABELS,
+            DRAWING_METHOD_KINDS,
+            EQUIPMENT_CATEGORIES,
+        )
         from tubing_master.ui.add_process_dialog import PROCESS_KIND_LABELS
 
         needle = label.strip().lower()
-        names = [lab for _k, lab in EQUIPMENT_CATEGORIES] + list(PROCESS_KIND_LABELS.values())
+        names = [lab for k, lab in EQUIPMENT_CATEGORIES if k != "drawing"] + [
+            lab for k, lab in PROCESS_KIND_LABELS.items() if k not in DRAWING_METHOD_KINDS
+        ]
+        names += [
+            self._drawing_method_names.get(k) or DEFAULT_DRAWING_METHOD_LABELS[k]
+            for k in DRAWING_METHOD_KINDS
+            if k != except_key
+        ]
         names += [lab for k, lab in self._equipment_custom_types if k != except_key]
         return any(n.lower() == needle for n in names)
 
@@ -7477,10 +7597,25 @@ class TubingMaster(QMainWindow):
         self._set_equipment_dirty(True)
 
     def _on_process_type_renamed(self, item: QListWidgetItem) -> None:
+        from tubing_master.plant_equipment import DEFAULT_DRAWING_METHOD_LABELS, DRAWING_METHOD_KINDS
+
         key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        new = item.text().strip()
+        if key in DRAWING_METHOD_KINDS:
+            old = self._drawing_method_names.get(key) or DEFAULT_DRAWING_METHOD_LABELS[key]
+            if new == old:
+                return
+            if not new or self._equipment_type_label_taken(new, except_key=key):
+                QTimer.singleShot(0, lambda: self._rebuild_equipment_category_list(key))
+                return
+            if new.lower() == DEFAULT_DRAWING_METHOD_LABELS[key].lower():
+                self._drawing_method_names.pop(key, None)
+            else:
+                self._drawing_method_names[key] = new
+            self._set_equipment_dirty(True)
+            return
         if not key.startswith("custom_"):
             return
-        new = item.text().strip()
         old = dict(self._equipment_custom_types).get(key, "")
         if new == old:
             return
@@ -7491,7 +7626,7 @@ class TubingMaster(QMainWindow):
         self._set_equipment_dirty(True)
 
     def _on_equipment_add(self) -> None:
-        cat = self._equipment_current_category()
+        cat = self._equipment_catalog_category()
         name = self.equipment_name_edit.text().strip()
         if not cat or not name:
             return
@@ -7509,7 +7644,7 @@ class TubingMaster(QMainWindow):
         self._set_equipment_dirty(True)
 
     def _on_equipment_remove(self) -> None:
-        cat = self._equipment_current_category()
+        cat = self._equipment_catalog_category()
         row = self.equipment_table.currentRow()
         names = list(self._equipment_catalog.get(cat, []))
         if not (0 <= row < len(names)):
@@ -7521,7 +7656,7 @@ class TubingMaster(QMainWindow):
         self._set_equipment_dirty(True)
 
     def _on_equipment_move(self, delta: int) -> None:
-        cat = self._equipment_current_category()
+        cat = self._equipment_catalog_category()
         row = self.equipment_table.currentRow()
         names = list(self._equipment_catalog.get(cat, []))
         dest = row + delta
@@ -7535,13 +7670,14 @@ class TubingMaster(QMainWindow):
     def _on_equipment_item_changed(self, item: QTableWidgetItem) -> None:
         if self._equipment_populating:
             return
-        cat = self._equipment_current_category()
+        raw_cat = self._equipment_current_category()
+        cat = self._equipment_catalog_category(raw_cat)
         row = item.row()
         names = list(self._equipment_catalog.get(cat, []))
         if not (0 <= row < len(names)):
             return
         new = item.text().strip()
-        cols = self._plant_columns(TABLE_GASES if cat == _GASES_CATEGORY else TABLE_EQUIPMENT)
+        cols = self._plant_columns(TABLE_GASES if raw_cat == _GASES_CATEGORY else TABLE_EQUIPMENT)
         key = cols[item.column()][0] if 0 <= item.column() < len(cols) else ""
         if key != "name":
             store = self._equipment_detail_store(cat)
@@ -7581,6 +7717,7 @@ class TubingMaster(QMainWindow):
         self._equipment_catalog = builtin_equipment_presets()
         self._equipment_catalog[_GASES_CATEGORY] = builtin_protective_gases()
         self._equipment_custom_types = []
+        self._drawing_method_names = {}
         self._lubricants = builtin_lubricants()
         self._equipment_details = {}
         self._lubricant_details = {}
@@ -7599,6 +7736,7 @@ class TubingMaster(QMainWindow):
             equipment_details=self._equipment_details,
             lubricant_details=self._lubricant_details,
             gas_details=self._gas_details,
+            drawing_method_names=self._drawing_method_names,
         )
         self._reload_equipment_catalog()
         # Renamed plant-defined types show their new name on existing schedule lines.

@@ -251,6 +251,44 @@ def test_table_column_layouts(tmp_path, monkeypatch):
     assert load_table_columns("equipment")[2] == ("x_speed", "Max Speed")
 
 
+def test_drawing_method_names_are_saved(tmp_path, monkeypatch):
+    from tubing_master.bom_detail import _kind_label, _step_prefix
+    from tubing_master.plant_equipment import (
+        drawing_method_display_label,
+        drawing_method_step_prefix,
+        load_drawing_method_names,
+        load_managed_equipment,
+        save_managed_equipment,
+    )
+    from tubing_master.ui.add_process_dialog import (
+        drawing_kind_from_method,
+        normalize_process_kind,
+        process_kind_display_label,
+        process_kind_step_prefix,
+    )
+
+    path = tmp_path / "plant_equipment.json"
+    monkeypatch.setattr("tubing_master.plant_equipment.plant_equipment_path", lambda: path)
+    assert process_kind_display_label("sink_drawing") == "Sink Drawing"
+    assert process_kind_step_prefix("sink_drawing") == "Sink"
+    save_managed_equipment(
+        load_managed_equipment(),
+        drawing_method_names={"sink_drawing": "Hollow Draw", "floating_plug_drawing": "Floating Plug Drawing"},
+    )
+    assert load_drawing_method_names() == {"sink_drawing": "Hollow Draw"}
+    assert drawing_method_display_label("sink_drawing") == "Hollow Draw"
+    assert drawing_method_step_prefix("sink_drawing") == "Hollow Draw"
+    assert process_kind_display_label("sink_drawing") == "Hollow Draw"
+    assert process_kind_step_prefix("sink_drawing") == "Hollow Draw"
+    assert _kind_label("sink_drawing") == "Hollow Draw"
+    assert _step_prefix("sink_drawing") == "Hollow Draw"
+    assert normalize_process_kind("Hollow Draw") == "sink_drawing"
+    assert drawing_kind_from_method("Hollow Draw") == "sink_drawing"
+    # Other writers keep the names.
+    add_plant_equipment("drawing", "Shop bench")
+    assert load_drawing_method_names() == {"sink_drawing": "Hollow Draw"}
+
+
 def test_gas_details_default_columns(tmp_path, monkeypatch):
     from tubing_master.plant_equipment import load_gas_details, load_managed_equipment, load_table_columns, save_managed_equipment
 

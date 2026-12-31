@@ -17,6 +17,30 @@ _GASES_KEY = "_protective_gases"
 _EQUIPMENT_DETAILS_KEY = "_equipment_details"
 _GAS_DETAILS_KEY = "_gas_details"
 _TABLE_COLUMNS_KEY = "_table_columns"
+_DRAWING_METHOD_NAMES_KEY = "_drawing_method_names"
+# Canonical drawing methods the plant can rename. Keys stay fixed for the schedule and calculations.
+DRAWING_METHOD_KINDS: tuple[str, ...] = (
+    "sink_drawing",
+    "floating_plug_drawing",
+    "long_mandrel_drawing",
+    "fixed_plug_drawing",
+)
+DEFAULT_DRAWING_METHOD_LABELS: Dict[str, str] = {
+    "sink_drawing": "Sink Drawing",
+    "floating_plug_drawing": "Floating Plug Drawing",
+    "long_mandrel_drawing": "Long Mandrel Drawing",
+    "fixed_plug_drawing": "Fixed Plug Drawing",
+    "short_mandrel_drawing": "Short Mandrel Drawing",
+    "tethered_plug_drawing": "Tethered Plug Drawing",
+}
+DEFAULT_DRAWING_METHOD_PREFIXES: Dict[str, str] = {
+    "sink_drawing": "Sink",
+    "floating_plug_drawing": "Floating Plug",
+    "long_mandrel_drawing": "Long Mandrel",
+    "fixed_plug_drawing": "Fixed Plug",
+    "short_mandrel_drawing": "Short Mandrel",
+    "tethered_plug_drawing": "Tethered Plug",
+}
 # Free-text details the plant keeps for each equipment / lubricant entry.
 DETAIL_FIELDS: tuple[tuple[str, str], ...] = (
     ("model", "Model"),
@@ -222,6 +246,50 @@ def custom_process_label(kind: str) -> str:
     return key[len(CUSTOM_KIND_PREFIX):].replace("_", " ").title() or "Process"
 
 
+def _clean_drawing_method_names(raw: object) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not isinstance(raw, dict):
+        return out
+    seen: set[str] = set()
+    for kind in DRAWING_METHOD_KINDS:
+        label = str(raw.get(kind) or "").strip()
+        default = DEFAULT_DRAWING_METHOD_LABELS[kind]
+        if not label or label.lower() == default.lower() or label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        out[kind] = label
+    return out
+
+
+def load_drawing_method_names() -> Dict[str, str]:
+    """Plant names for drawing methods, only where they differ from the built-in labels."""
+    return _clean_drawing_method_names(_read_raw().get(_DRAWING_METHOD_NAMES_KEY))
+
+
+def drawing_method_display_label(kind: str) -> str:
+    key = str(kind or "").strip().lower()
+    return load_drawing_method_names().get(key) or DEFAULT_DRAWING_METHOD_LABELS.get(key, key.replace("_", " ").title())
+
+
+def drawing_method_step_prefix(kind: str) -> str:
+    """Pass Schedule row prefix: the plant name when renamed, otherwise the short built-in prefix."""
+    key = str(kind or "").strip().lower()
+    custom = load_drawing_method_names().get(key)
+    if custom:
+        return custom
+    return DEFAULT_DRAWING_METHOD_PREFIXES.get(key, drawing_method_display_label(key))
+
+
+def drawing_kind_for_plant_name(text: object) -> str:
+    needle = str(text or "").strip().lower()
+    if not needle:
+        return ""
+    for kind, label in load_drawing_method_names().items():
+        if label.lower() == needle:
+            return kind
+    return ""
+
+
 def custom_process_key_for_label(label: str, existing: List[str]) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", str(label or "").strip().lower()).strip("_") or "process"
     key = f"{CUSTOM_KIND_PREFIX}{slug}"
@@ -283,6 +351,7 @@ def save_managed_equipment(
     equipment_details: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None,
     lubricant_details: Optional[Dict[str, Dict[str, str]]] = None,
     gas_details: Optional[Dict[str, Dict[str, str]]] = None,
+    drawing_method_names: Optional[Dict[str, str]] = None,
 ) -> None:
     """Write the plant list; ``None`` keeps what is saved for that part.
 
@@ -316,6 +385,9 @@ def save_managed_equipment(
     columns = _read_raw().get(_TABLE_COLUMNS_KEY)
     if isinstance(columns, dict):
         payload[_TABLE_COLUMNS_KEY] = columns
+    names = load_drawing_method_names() if drawing_method_names is None else _clean_drawing_method_names(drawing_method_names)
+    if names:
+        payload[_DRAWING_METHOD_NAMES_KEY] = names
     eq_fields = detail_fields(TABLE_EQUIPMENT)
     saved_details: Dict[str, Dict[str, Dict[str, str]]] = {}
     for cat, _label in list(EQUIPMENT_CATEGORIES) + types:
@@ -356,7 +428,14 @@ def save_plant_equipment(catalog: Dict[str, List[str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = _read_raw()
     payload: Dict[str, object] = dict(_empty_catalog())
-    for key in (_LUBRICANTS_KEY, _GASES_KEY, _EQUIPMENT_DETAILS_KEY, _GAS_DETAILS_KEY, _TABLE_COLUMNS_KEY):
+    for key in (
+        _LUBRICANTS_KEY,
+        _GASES_KEY,
+        _EQUIPMENT_DETAILS_KEY,
+        _GAS_DETAILS_KEY,
+        _TABLE_COLUMNS_KEY,
+        _DRAWING_METHOD_NAMES_KEY,
+    ):
         if raw.get(key) is not None:
             payload[key] = raw[key]
     for kind in _kind_order():

@@ -70,6 +70,22 @@ def test_quotation_pass_charges_include_full_schedule():
     assert "1050" in anneal["description"]
 
 
+def test_process_bom_omits_annealing_lines():
+    from tubing_master.bom_detail import process_bom_detail_rows
+
+    rows = process_bom_detail_rows(_project())
+    assert all(r.get("kind") != "annealing" for r in rows)
+    steps = [r["step"] for r in rows]
+    assert "Annealing 2" not in steps
+    assert "Incoming" in steps
+    assert "Long Mandrel 1" in steps
+    assert "Long Mandrel 3" in steps
+    assert "Sandblasting 4" in steps
+    # Geometry still held across the omitted anneal: second die starts at first die exit
+    dies = [r for r in rows if r["row_kind"] == "die"]
+    assert dies[0]["od_after"] == dies[1]["od_before"]
+
+
 def test_per_pass_drawing_subtype_controls_step_and_mandrel_tool():
     proj = {
         "in_od_mm": 12.0,

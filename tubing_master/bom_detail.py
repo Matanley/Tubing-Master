@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 from tubing_master.engine import annulus_od_id_trajectory, drawing_pass_dicts
-from tubing_master.plant_equipment import custom_process_label, is_custom_process_kind
+from tubing_master.plant_equipment import (
+    DRAWING_METHOD_KINDS,
+    custom_process_label,
+    drawing_kind_for_plant_name,
+    drawing_method_display_label,
+    drawing_method_step_prefix,
+    is_custom_process_kind,
+)
 
 _PROCESS_KIND_LABELS: Dict[str, str] = {
     "reducer": "Reducer",
@@ -54,6 +61,9 @@ _DRAW_KINDS = frozenset(
 
 
 def _drawing_kind_from_method(method: str) -> str:
+    named = drawing_kind_for_plant_name(method)
+    if named:
+        return named
     m = (method or "").strip().lower()
     if "floating" in m and "plug" in m:
         return "floating_plug_drawing"
@@ -113,6 +123,9 @@ def _normalize_kind(raw: Any, *, area_reduction: float = 0.0) -> str:
     s = aliases.get(s, s)
     if s in _PROCESS_KIND_LABELS or is_custom_process_kind(s):
         return s
+    named = drawing_kind_for_plant_name(raw) or drawing_kind_for_plant_name(s.replace("_", " "))
+    if named:
+        return named
     if float(area_reduction or 0.0) > 0.0:
         return "drawing"
     return "drawing"
@@ -126,6 +139,8 @@ def _kind_label(kind: str, *, fallback_method: str = "") -> str:
         mapped = _drawing_kind_from_method(fallback_method)
         if mapped != "drawing":
             k = mapped
+    if k in DRAWING_METHOD_KINDS:
+        return drawing_method_display_label(k)
     return _PROCESS_KIND_LABELS.get(k, k.replace("_", " ").title())
 
 
@@ -135,6 +150,8 @@ def _step_prefix(kind: str, *, fallback_method: str = "") -> str:
         mapped = _drawing_kind_from_method(fallback_method)
         if mapped != "drawing":
             k = mapped
+    if k in DRAWING_METHOD_KINDS:
+        return drawing_method_step_prefix(k)
     return _PROCESS_STEP_PREFIXES.get(k, _kind_label(k))
 
 
@@ -370,6 +387,11 @@ def compute_pass_die_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
 
     return rows
+
+
+def process_bom_detail_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Process BOM detail rows: the full schedule except annealing lines."""
+    return [r for r in compute_pass_die_rows(project) if str(r.get("kind") or "") != "annealing"]
 
 
 def merge_detail_into_pass_bom_payload(

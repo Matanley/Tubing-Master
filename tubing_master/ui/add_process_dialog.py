@@ -35,8 +35,6 @@ DIALOG_PROCESS_KIND_ORDER: tuple[str, ...] = (
     "floating_plug_drawing",
     "long_mandrel_drawing",
     "fixed_plug_drawing",
-    "short_mandrel_drawing",
-    "tethered_plug_drawing",
     "annealing",
     "straightening",
     "sandblasting",
@@ -151,6 +149,11 @@ _DRAWING_KIND_SET = frozenset(DRAWING_PROCESS_KINDS)
 
 def drawing_kind_from_method(method_text: Any) -> str:
     """Map Tubing Project Drawing Method text to canonical drawing process kind."""
+    from tubing_master.plant_equipment import drawing_kind_for_plant_name
+
+    named = drawing_kind_for_plant_name(method_text)
+    if named:
+        return named
     m = str(method_text or "").strip().lower()
     if "floating" in m and "plug" in m:
         return "floating_plug_drawing"
@@ -211,6 +214,11 @@ def normalize_process_kind(raw: Any, *, area_reduction: float = 0.0) -> str:
     s = aliases.get(s, s)
     if s in PROCESS_KIND_LABELS or _is_custom_kind(s):
         return s
+    from tubing_master.plant_equipment import drawing_kind_for_plant_name
+
+    named = drawing_kind_for_plant_name(raw) or drawing_kind_for_plant_name(s.replace("_", " "))
+    if named:
+        return named
     if float(area_reduction or 0.0) > 0.0:
         return "drawing"
     return "drawing"
@@ -274,6 +282,10 @@ def process_kind_display_label(kind: str) -> str:
         from tubing_master.plant_equipment import custom_process_label
 
         return custom_process_label(k)
+    from tubing_master.plant_equipment import DRAWING_METHOD_KINDS, drawing_method_display_label
+
+    if k in DRAWING_METHOD_KINDS:
+        return drawing_method_display_label(k)
     return PROCESS_KIND_LABELS.get(k, k.replace("_", " ").title())
 
 
@@ -286,6 +298,10 @@ def process_kind_step_prefix(kind: str, *, fallback_method: str = "") -> str:
             k = mapped
     if _is_custom_kind(k):
         return process_kind_display_label(k)
+    from tubing_master.plant_equipment import DRAWING_METHOD_KINDS, drawing_method_step_prefix
+
+    if k in DRAWING_METHOD_KINDS:
+        return drawing_method_step_prefix(k)
     return PROCESS_KIND_STEP_PREFIXES.get(k, PROCESS_KIND_LABELS.get(k, k.title()))
 
 
@@ -340,6 +356,9 @@ class AddProcessDialog(QDialog):
             self._initial.get("kind") or default_kind,
             area_reduction=float(self._initial.get("r", 0) or 0),
         )
+        # Older schedules may still use a drawing method that is no longer offered.
+        if start_kind in PROCESS_KIND_LABELS and self.kind_combo.findData(start_kind) < 0:
+            self.kind_combo.addItem(process_kind_display_label(start_kind), start_kind)
         if start_kind == "drawing" and self.kind_combo.findData("drawing") < 0:
             mapped = drawing_kind_from_method(self._default_drawing_method)
             start_kind = mapped if mapped != "drawing" else "sink_drawing"
